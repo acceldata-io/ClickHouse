@@ -52,10 +52,10 @@ std::vector<String> RangerAgentSupervisor::buildCommandArgs() const
 
     if (is_jar)
     {
-        // Java agent: <java> <jvm_opts> -cp <conf_dir>:<jar> <main_class> --supervised
+        // Java agent: <java> <jvm_opts> -D<props> -cp <conf_dir>:<jar> <main_class> --supervised
         // Do NOT use -jar: it ignores -cp, and agent needs conf_dir on classpath
 
-        // 1. Add jvm_opts first (e.g., -Xmx512m -Dagent.port=0)
+        // 1. Add jvm_opts first (plain JVM flags only, e.g., -Xmx512m)
         if (!config.jvm_opts.empty())
         {
             std::istringstream iss(config.jvm_opts);
@@ -66,17 +66,25 @@ std::vector<String> RangerAgentSupervisor::buildCommandArgs() const
             }
         }
 
-        // 2. Add -cp <conf_dir>:<jar>
+        // 2. Add system properties from config (single source of truth)
+        args.push_back("-Dagent.host=" + config.host);
+        args.push_back("-Dagent.port=" + std::to_string(config.port));
+        if (!config.principal.empty())
+            args.push_back("-Dagent.principal=" + config.principal);
+        if (!config.keytab_path.empty())
+            args.push_back("-Dagent.keytab=" + config.keytab_path);
+
+        // 3. Add -cp <conf_dir>:<jar>
         args.push_back("-cp");
         args.push_back(config.conf_dir + ":" + config.jar_path);
 
-        // 3. Add main class (default: com.acceldata.clickhouse.ranger.AgentMain)
+        // 4. Add main class (default: com.acceldata.clickhouse.ranger.AgentMain)
         String main_class = config.main_class.empty()
             ? "com.acceldata.clickhouse.ranger.AgentMain"
             : config.main_class;
         args.push_back(main_class);
 
-        // 4. Always add --supervised for fail-stop behavior
+        // 5. Always add --supervised for fail-stop behavior
         args.push_back("--supervised");
     }
     else
@@ -422,6 +430,14 @@ void RangerAgentSupervisor::start()
 
     LOG_INFO(getLogger("RangerAgentSupervisor"),
         "Ranger agent is ready on port {}", agent_port);
+
+    // Warn if agent port differs from configured port
+    if (agent_port != config.port)
+    {
+        LOG_WARNING(getLogger("RangerAgentSupervisor"),
+            "Agent reported port {} differs from configured port {}. Using agent's port.",
+            agent_port, config.port);
+    }
 
     // Mark as running and start watcher thread
     running.store(true, std::memory_order_release);

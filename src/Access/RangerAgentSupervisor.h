@@ -25,6 +25,8 @@ public:
         String conf_dir;                 // Agent configuration directory (required)
         String jvm_opts;                 // JVM options or script args, space-separated (optional)
         String main_class;               // Java main class (default: com.acceldata.clickhouse.ranger.AgentMain)
+        String host;                     // Agent IPC host (default: 127.0.0.1)
+        UInt16 port = 9092;              // Agent IPC port (default: 9092)
         String principal;                // Kerberos principal (optional)
         String keytab_path;              // Kerberos keytab path (optional)
         UInt32 start_timeout_ms = 10000; // Timeout waiting for READY

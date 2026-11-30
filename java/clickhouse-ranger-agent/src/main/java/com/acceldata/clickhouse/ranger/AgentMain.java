@@ -17,7 +17,7 @@ import org.apache.hadoop.security.UserGroupInformation;
  * requests from ClickHouse over a local TCP socket (see RequestHandler for the protocol).
  *
  * Usage:
- *   java [-Dagent.port=9099] [-Dagent.host=127.0.0.1]
+ *   java [-Dagent.port=9092] [-Dagent.host=127.0.0.1]
  *        [-Dagent.principal=... -Dagent.keytab=...]          (Kerberos login from keytab; else ticket cache)
  *        -cp conf:target/clickhouse-ranger-agent-0.1.0-SNAPSHOT.jar \
  *        com.acceldata.clickhouse.ranger.AgentMain [--supervised | --daemon]
@@ -36,17 +36,26 @@ public class AgentMain {
         boolean supervised = Arrays.asList(args).contains("--supervised");
         boolean daemon = Arrays.asList(args).contains("--daemon");
 
-        // 1) Must be first: configure Hadoop security BEFORE any Ranger/Hadoop object is created,
-        //    otherwise the login user can get cached as SIMPLE.
-        loginIfKerberos();
+        // 1) Read agent configuration from system properties (passed by C++ supervisor)
+        String host = System.getProperty("agent.host", "127.0.0.1");
+        int port = Integer.getInteger("agent.port", 9092);
+        String principal = System.getProperty("agent.principal");
+        String keytab = System.getProperty("agent.keytab");
 
-        // 2) Ranger plugin
+        // Log effective configuration (not secrets)
+        System.out.println("Agent config: host=" + host + " port=" + port
+            + (principal != null ? " principal=" + principal : "")
+            + (keytab != null ? " keytab=<set>" : ""));
+
+        // 2) Must be first: configure Hadoop security BEFORE any Ranger/Hadoop object is created,
+        //    otherwise the login user can get cached as SIMPLE.
+        loginIfKerberos(principal, keytab);
+
+        // 3) Ranger plugin
         ClickHouseAuthorizer authorizer = new ClickHouseAuthorizer();
         authorizer.init();
 
-        // 3) IPC server
-        String host = System.getProperty("agent.host", "127.0.0.1");
-        int port = Integer.getInteger("agent.port", 9099);
+        // 4) IPC server
         int maxConnections = Integer.getInteger("agent.maxConnections", 64);
         int idleTimeoutMs = Integer.getInteger("agent.idleTimeoutMs", 300_000);
         IpcServer server = new IpcServer(new RequestHandler(authorizer), host, port, maxConnections, idleTimeoutMs);
@@ -118,31 +127,40 @@ public class AgentMain {
     }
 
     /**
-     * Applies Hadoop security settings (core-site.xml on the classpath) and, when Kerberos is on,
-     * logs in and FAILS FAST if no Kerberos credentials are available. Without this, a bad ticket
-     * cache silently falls back to SIMPLE auth and the agent keeps judging with a stale policy cache.
+     * Configure Hadoop security and login if Kerberos credentials are provided.
+     * If principal is set, enables Kerberos programmatically (doesn't depend on core-site.xml).
+     * FAILS FAST if credentials are invalid to avoid running with stale policies.
      */
-    private static void loginIfKerberos() throws IOException {
+    private static void loginIfKerberos(String principal, String keytab) throws IOException {
         Configuration hconf = new Configuration();   // loads core-site.xml from the classpath
+
+        // If principal is provided, enable Kerberos programmatically
+        boolean useKeytab = principal != null && keytab != null;
+        if (principal != null) {
+            hconf.set("hadoop.security.authentication", "kerberos");
+        }
+
         UserGroupInformation.setConfiguration(hconf);
+
         if (!UserGroupInformation.isSecurityEnabled()) {
-            System.out.println("Hadoop security: SIMPLE (Kerberos not enabled in core-site.xml)");
+            System.out.println("Hadoop security: SIMPLE (Kerberos not enabled)");
             return;
         }
-        String principal = System.getProperty("agent.principal");
-        String keytab = System.getProperty("agent.keytab");
-        boolean useKeytab = principal != null && keytab != null;
+
         if (useKeytab) {
             UserGroupInformation.loginUserFromKeytab(principal, keytab);
         }
+
         UserGroupInformation ugi = UserGroupInformation.getLoginUser();
         if (!ugi.hasKerberosCredentials()) {
             System.err.println("FATAL: Kerberos is enabled but login failed (auth: "
-                + ugi.getAuthenticationMethod() + "). Run kinit, or pass -Dagent.principal/-Dagent.keytab.");
+                + ugi.getAuthenticationMethod() + "). Pass agent.principal and agent.keytab, or run kinit.");
             System.exit(1);
         }
+
         System.out.println("Kerberos login OK as " + ugi.getUserName()
             + (useKeytab ? " (keytab)" : " (ticket cache)"));
+
         if (useKeytab) {
             // Keytab TGTs expire; re-login when needed.
             ScheduledExecutorService relogin = Executors.newSingleThreadScheduledExecutor(r -> {

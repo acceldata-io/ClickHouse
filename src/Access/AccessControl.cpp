@@ -324,7 +324,7 @@ void AccessControl::setupFromMainConfig(const Poco::Util::AbstractConfiguration 
         // Read Ranger configuration
         RangerClient::Config client_config;
         client_config.host = config_.getString("ranger.agent.host", "127.0.0.1");
-        client_config.port = config_.getUInt("ranger.agent.port", 9099);
+        client_config.port = config_.getUInt("ranger.agent.port", 9092);
         client_config.connect_timeout_ms = config_.getUInt("ranger.connect_timeout_ms", 2000);
         client_config.send_timeout_ms = config_.getUInt("ranger.send_timeout_ms", 2000);
         client_config.receive_timeout_ms = config_.getUInt("ranger.receive_timeout_ms", 2000);
@@ -339,6 +339,8 @@ void AccessControl::setupFromMainConfig(const Poco::Util::AbstractConfiguration 
         supervisor_config.conf_dir = config_.getString("ranger.agent.conf_dir"); // Required
         supervisor_config.jvm_opts = config_.getString("ranger.agent.jvm_opts", "");
         supervisor_config.main_class = config_.getString("ranger.agent.main_class", "com.acceldata.clickhouse.ranger.AgentMain");
+        supervisor_config.host = client_config.host;  // Same as client (single source of truth)
+        supervisor_config.port = client_config.port;  // Same as client (single source of truth)
         supervisor_config.principal = config_.getString("ranger.agent.principal", "");
         supervisor_config.keytab_path = config_.getString("ranger.agent.keytab", "");
         supervisor_config.start_timeout_ms = config_.getUInt("ranger.agent.start_timeout_ms", 10000);
