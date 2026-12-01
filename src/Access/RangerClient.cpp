@@ -113,7 +113,7 @@ bool RangerClient::sendRequestImpl(const String & request, String & response_out
         while (!response_out.empty() && response_out.back() == '\r')
             response_out.pop_back();
 
-        // Close connection after each request (MVP: no keep-alive)
+        // Close connection after each request (no keep-alive)
         socket.reset();
 
         return true;
@@ -156,7 +156,8 @@ bool RangerClient::checkAccess(
     const String & database,
     const String & table,
     const String & column,
-    String * reason_out)
+    String * reason_out,
+    const String & parameter)
 {
     // Before READY, deny everything
     if (!isReady())
@@ -175,6 +176,7 @@ bool RangerClient::checkAccess(
         sanitizeField(database, "database");
         sanitizeField(table, "table");
         sanitizeField(column, "column");
+        sanitizeField(parameter, "parameter");
     }
     catch (const Exception & e)
     {
@@ -184,8 +186,9 @@ bool RangerClient::checkAccess(
         return false;
     }
 
-    // Build request: CHECK\tuser\tprivileges\tdatabase\ttable\tcolumn
-    String request = "CHECK\t" + user + "\t" + privileges + "\t" + database + "\t" + table + "\t" + column;
+    // Build request: CHECK\tuser\tprivileges\tdatabase\ttable\tcolumn\tgroups\tparameter
+    // Missing database/table/column are sent as empty strings (never dropped); groups is left empty.
+    String request = "CHECK\t" + user + "\t" + privileges + "\t" + database + "\t" + table + "\t" + column + "\t\t" + parameter;
 
     std::lock_guard lock(mutex);
 

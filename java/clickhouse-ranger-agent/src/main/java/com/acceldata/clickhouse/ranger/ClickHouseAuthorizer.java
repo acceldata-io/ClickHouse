@@ -2,6 +2,7 @@ package com.acceldata.clickhouse.ranger;
 
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 
 import org.apache.hadoop.security.UserGroupInformation;
@@ -20,10 +21,6 @@ public class ClickHouseAuthorizer implements AccessChecker {
     // Must match the service definition name registered in Ranger Admin.
     static final String SERVICE_TYPE = "clickhouse";
     static final String APP_ID = "clickhouse";
-
-    static final String RES_DATABASE = "database";
-    static final String RES_TABLE = "table";
-    static final String RES_COLUMN = "column";
 
     private final RangerBasePlugin plugin = new RangerBasePlugin(SERVICE_TYPE, APP_ID);
 
@@ -45,19 +42,17 @@ public class ClickHouseAuthorizer implements AccessChecker {
     }
 
     /**
-     * @param accessType Ranger access type: select, insert, update, delete, alter, create, drop, show
-     * @param database   required
-     * @param table      optional (null for database-level checks)
-     * @param column     optional (null for table-level checks)
+     * @param accessType Ranger access type (select, insert, ..., source, cluster, serviceadmin)
+     * @param resource   resource name -> value as in the service def (database/table/column, storage-type,
+     *                   named_collection, table_engine, global); only the given names are set
      * @param groups     explicit groups, or null to resolve through Hadoop UserGroupInformation
      */
     @Override
-    public boolean isAllowed(String user, Set<String> groups, String accessType,
-                             String database, String table, String column) {
+    public boolean isAllowed(String user, Set<String> groups, String accessType, Map<String, String> resource0) {
         RangerAccessResourceImpl resource = new RangerAccessResourceImpl();
-        if (database != null) resource.setValue(RES_DATABASE, database);
-        if (table != null) resource.setValue(RES_TABLE, table);
-        if (column != null) resource.setValue(RES_COLUMN, column);
+        for (Map.Entry<String, String> e : resource0.entrySet()) {
+            if (e.getValue() != null) resource.setValue(e.getKey(), e.getValue());
+        }
 
         Set<String> userGroups = groups != null ? groups : resolveGroups(user);
         RangerAccessRequestImpl request =

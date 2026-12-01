@@ -1,5 +1,6 @@
 package com.acceldata.clickhouse.ranger;
 
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -9,11 +10,11 @@ import java.util.Set;
 public interface AccessChecker {
     /**
      * @param accessType Ranger access type (select, insert, update, delete, alter, create, drop, show)
+     * @param resource   Ranger resource name -> value, e.g. {database=db1, table=t1} or {global=*}
      * @param groups     explicit groups, or null to let the implementation resolve them
      * @return true only if Ranger explicitly allows; everything else is false (fail-closed)
      */
-    boolean isAllowed(String user, Set<String> groups, String accessType,
-                      String database, String table, String column);
+    boolean isAllowed(String user, Set<String> groups, String accessType, Map<String, String> resource);
 
     /** Force a policy download now. */
     void refreshPolicies();

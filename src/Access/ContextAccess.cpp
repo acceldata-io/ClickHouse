@@ -94,7 +94,8 @@ namespace
         const String & database,
         const String & table,
         const String & column,
-        String * reason_out = nullptr)
+        String * reason_out = nullptr,
+        const String & parameter = {})
     {
         if (!ranger_client || !ranger_client->isReady())
         {
@@ -103,7 +104,7 @@ namespace
             return false;
         }
 
-        return ranger_client->checkAccess(user_name, privilege, database, table, column, reason_out);
+        return ranger_client->checkAccess(user_name, privilege, database, table, column, reason_out, parameter);
     }
 }
 
@@ -675,6 +676,7 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
             AccessRightsElement element(flags, args...);
             String db_str(element.database);
             String table_str(element.table);
+            String parameter_str(element.parameter);
 
             // Get leaf privileges
             auto keywords = flags.toKeywords();
@@ -694,7 +696,7 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
                         current_user, privilege_str, db_str, table_str);
 
                     if (!checkRangerSingle(ranger_client, current_user, privilege_str,
-                                          db_str, table_str, ""))
+                                          db_str, table_str, "", nullptr, parameter_str))
                     {
                         granted = false;
                         break;

@@ -21,8 +21,11 @@ public class ProtocolSelfTest {
     /** Fake policy: clickhouse may do everything except drop on db1.secret; admin only select/show; error user throws. */
     static class Fake implements AccessChecker {
         List<String> calls = new ArrayList<>();
-        public boolean isAllowed(String user, Set<String> groups, String a, String db, String t, String c) {
+        List<String> resources = new ArrayList<>();
+        public boolean isAllowed(String user, Set<String> groups, String a, Map<String, String> res) {
+            String db = res.get("database"), t = res.get("table"), c = res.get("column");
             calls.add(user + "/" + a + "/" + db + "/" + t + "/" + c + "/" + groups);
+            resources.add(a + " " + res);
             if (user.equals("boom")) throw new RuntimeException("x");
             if (user.equals("clickhouse")) return !(a.equals("drop") && "secret".equals(t));
             if (user.equals("admin")) return a.equals("select") || a.equals("show");
@@ -38,19 +41,20 @@ public class ProtocolSelfTest {
         eq("map ALTER UPDATE", "update", PrivilegeMapper.map("ALTER UPDATE"));
         eq("map ALTER_DELETE", "delete", PrivilegeMapper.map("ALTER_DELETE"));
         eq("map ALTER ADD COLUMN", "alter", PrivilegeMapper.map("ALTER ADD COLUMN"));
-        eq("map ALTER_TABLE", "alter", PrivilegeMapper.map("ALTER_TABLE"));
-        eq("map ALTER USER excluded", null, PrivilegeMapper.map("ALTER USER"));
+        eq("map ALTER_TABLE group unmapped", null, PrivilegeMapper.map("ALTER_TABLE"));
+        eq("map ALTER USER serviceadmin", "serviceadmin", PrivilegeMapper.map("ALTER USER"));
         eq("map CREATE TABLE", "create", PrivilegeMapper.map("CREATE TABLE"));
-        eq("map CREATE USER excluded", null, PrivilegeMapper.map("CREATE USER"));
+        eq("map CREATE USER serviceadmin", "serviceadmin", PrivilegeMapper.map("CREATE USER"));
         eq("map DROP DATABASE", "drop", PrivilegeMapper.map("DROP DATABASE"));
         eq("map SHOW TABLES", "show", PrivilegeMapper.map("SHOW TABLES"));
-        eq("map SHOW USERS excluded", null, PrivilegeMapper.map("SHOW USERS"));
-        eq("map TRUNCATE unmapped", null, PrivilegeMapper.map("TRUNCATE"));
-        eq("map SYSTEM RELOAD unmapped", null, PrivilegeMapper.map("SYSTEM RELOAD CONFIG"));
+        eq("map SHOW USERS serviceadmin", "serviceadmin", PrivilegeMapper.map("SHOW USERS"));
+        eq("map TRUNCATE", "update", PrivilegeMapper.map("TRUNCATE"));
+        eq("map ROLE ADMIN unmapped", null, PrivilegeMapper.map("ROLE ADMIN"));
+        eq("map SYSTEM RELOAD serviceadmin", "serviceadmin", PrivilegeMapper.map("SYSTEM RELOAD CONFIG"));
         eq("map ALL unmapped", null, PrivilegeMapper.map("ALL"));
         eq("map null", null, PrivilegeMapper.map(null));
         eq("mapAll list", Arrays.asList("update", "delete"), PrivilegeMapper.mapAll("ALTER UPDATE,ALTER DELETE"));
-        eq("mapAll one bad => null", null, PrivilegeMapper.mapAll("SELECT,TRUNCATE"));
+        eq("mapAll one bad => null", null, PrivilegeMapper.mapAll("SELECT,ROLE ADMIN"));
         eq("mapAll empty => null", null, PrivilegeMapper.mapAll(" "));
 
         // handler
@@ -64,8 +68,38 @@ public class ProtocolSelfTest {
         eq("admin insert denied", "DENY\tdenied by Ranger: insert", h.handle("CHECK\tadmin\tINSERT\tdb1\tt1\t"));
         eq("multi priv all allowed", "ALLOW", h.handle("CHECK\tadmin\tSELECT,SHOW TABLES\tdb1\tt1\t"));
         eq("multi priv one denied", "DENY\tdenied by Ranger: insert", h.handle("CHECK\tadmin\tSELECT,INSERT\tdb1\tt1\t"));
-        eq("unmapped privilege", "DENY\tprivilege not supported: TRUNCATE", h.handle("CHECK\tclickhouse\tTRUNCATE\tdb1\tt1\t"));
-        eq("no database", true, h.handle("CHECK\tclickhouse\tSELECT\t\t\t").startsWith("DENY\tdatabase required"));
+        eq("unmapped privilege", "DENY\tprivilege not supported: ROLE ADMIN", h.handle("CHECK\tclickhouse\tROLE ADMIN\tdb1\tt1\t"));
+        eq("SELECT no database", "DENY\tprivilege requires a database or table: SELECT", h.handle("CHECK\tclickhouse\tSELECT\t\t\t"));
+        eq("INSERT no database", "DENY\tprivilege requires a database or table: INSERT", h.handle("CHECK\tclickhouse\tINSERT\t\t\t"));
+        eq("empty list item", true, h.handle("CHECK\tclickhouse\tSELECT,\tdb1\tt1\t").startsWith("DENY"));
+        String[][] nodb = {
+            {"CREATE FUNCTION", "", "create {global=*}"},
+            {"DROP FUNCTION", "", "drop {global=*}"},
+            {"SYSTEM RELOAD CONFIG", "", "serviceadmin {global=*}"},
+            {"CREATE USER", "", "serviceadmin {global=*}"},
+            {"CREATE ROW POLICY", "", "serviceadmin {global=*}"},
+            {"SYSTEM RESTART REPLICA", "db1\tt1", "serviceadmin {global=*}"},
+            {"CLUSTER", "", "cluster {global=*}"},
+            {"TABLE ENGINE", "", "create {table_engine=Memory}", "Memory"},
+            {"NAMED COLLECTION", "", "source {named_collection=nc1}", "nc1"},
+            {"CREATE NAMED COLLECTION", "", "create {named_collection=nc1}", "nc1"},
+            {"DROP NAMED COLLECTION", "", "drop {named_collection=nc1}", "nc1"},
+            {"S3", "", "source {storage-type=S3}"},
+            {"URL", "", "source {storage-type=URL}"},
+            {"CREATE TEMPORARY TABLE", "", "create {database=*, table=*, column=*}"},
+        };
+        for (String[] c : nodb) {
+            f.resources.clear();
+            String db = c[1].isEmpty() ? "\t" : c[1];
+            String param = c.length > 3 ? c[3] : "";
+            String r = h.handle("CHECK\tclickhouse\t" + c[0] + "\t" + db + "\t\t\t" + param);
+            eq("no-db " + c[0], "ALLOW", r);
+            eq("no-db resource " + c[0], Arrays.asList(c[2]), f.resources);
+        }
+        f.resources.clear();
+        eq("table function s3(): temp table + S3", "ALLOW", h.handle("CHECK\tclickhouse\tCREATE TEMPORARY TABLE,S3\t\t\t"));
+        eq("table function resources", Arrays.asList("create {database=*, table=*, column=*}", "source {storage-type=S3}"), f.resources);
+        eq("table function one denied", "DENY\tdenied by Ranger: source", h.handle("CHECK\tadmin\tS3\t\t\t"));
         eq("column without table", true, h.handle("CHECK\tclickhouse\tSELECT\tdb1\t\tc1").startsWith("DENY"));
         eq("too few fields", true, h.handle("CHECK\tclickhouse\tSELECT").startsWith("DENY\tbad request"));
         eq("unknown command", "DENY\tunknown command", h.handle("HELLO"));

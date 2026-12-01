@@ -30,7 +30,8 @@ public:
 
     /// Check access for a user. Returns true (allow) or false (deny).
     /// privileges: comma-separated ClickHouse privilege names (e.g., "SELECT,INSERT")
-    /// database/table/column: empty string if not specified
+    /// database/table/column: empty string if not specified (global-level checks have all three empty)
+    /// parameter: object name for parameterized privileges (TABLE ENGINE ON <engine>, NAMED COLLECTION ON <nc>)
     /// reason_out: filled with denial reason from agent if denied (optional)
     /// Thread-safe. Fail-closed: on error, returns false and fills reason_out.
     bool checkAccess(
@@ -39,7 +40,8 @@ public:
         const String & database,
         const String & table,
         const String & column,
-        String * reason_out = nullptr);
+        String * reason_out = nullptr,
+        const String & parameter = {});
 
     /// Ping the agent. Returns true if agent responds with PONG, false otherwise.
     bool ping();

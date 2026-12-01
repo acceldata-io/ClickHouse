@@ -1,8 +1,10 @@
 package com.acceldata.clickhouse.ranger;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -12,7 +14,7 @@ import java.util.Set;
  *   show, select, insert, update, delete, alter, create, drop, source, cluster, serviceadmin
  *
  * Ranger Resource Types:
- *   database, table, column, source-type, named_collection, table_engine, global
+ *   database, table, column, storage-type, named_collection, table_engine, global
  *
  * Names are normalized: upper-case, whitespace -> '_', so "ALTER UPDATE" == "ALTER_UPDATE".
  * CamelCase names (e.g., displaySecretsInShowAndSelect) have no underscores after normalization.
@@ -177,7 +179,7 @@ public final class PrivilegeMapper {
     public static List<String> mapAll(String commaSeparated) {
         if (commaSeparated == null || commaSeparated.trim().isEmpty()) return null;
         List<String> out = new ArrayList<>();
-        for (String p : commaSeparated.split(",")) {
+        for (String p : commaSeparated.split(",", -1)) {
             String a = map(p);
             if (a == null) return null;  // Any unmapped -> deny all
             out.add(a);
@@ -189,7 +191,7 @@ public final class PrivilegeMapper {
      * Determines Ranger resource type based on privilege and ClickHouse objects.
      *
      * Priority:
-     *   1. Privilege-based resource types (global, source-type, named_collection, table_engine)
+     *   1. Privilege-based resource types (global, storage-type, named_collection, table_engine)
      *   2. Data hierarchy (column > table > database)
      *
      * This ensures CREATE ROW POLICY ON db.t, SYSTEM RESTART REPLICA db.t are global,
@@ -213,7 +215,7 @@ public final class PrivilegeMapper {
 
         // 2. Source-type
         if (SOURCES.contains(p)) {
-            return "source-type";
+            return "storage-type";
         }
 
         // 3. Named collection
@@ -244,5 +246,63 @@ public final class PrivilegeMapper {
 
         // Default: database (for CREATE DATABASE without specific db name, or temporary tables)
         return "database";
+    }
+
+    static final String RES_DATABASE = "database";
+    static final String RES_TABLE = "table";
+    static final String RES_COLUMN = "column";
+    static final String RES_STORAGE_TYPE = "storage-type";
+    static final String RES_NAMED_COLLECTION = "named_collection";
+    static final String RES_TABLE_ENGINE = "table_engine";
+    static final String RES_GLOBAL = "global";
+
+    private static final Set<String> TEMP_TABLE = Set.of("CREATE_TEMPORARY_TABLE", "CREATE_ARBITRARY_TEMPORARY_TABLE");
+
+    /**
+     * Builds the Ranger resource (name -> value) for one privilege.
+     * Returns null when the privilege needs a database (or table) but none was given.
+     *
+     *   global                -> {global=*}
+     *   storage-type          -> {storage-type=<privilege name, e.g. S3>}  (SOURCES itself -> *)
+     *   named_collection      -> {named_collection=<parameter or *>}
+     *   table_engine          -> {table_engine=<parameter or *>}
+     *   CREATE TEMPORARY TABLE-> {database=*, table=*, column=*}
+     *   otherwise             -> database[/table[/column]]
+     *
+     * @param parameter object name for parameterized privileges (engine, named collection); may be null
+     */
+    public static Map<String, String> buildResource(String privilege, String database, String table,
+                                                    String column, String parameter) {
+        String p = normalize(privilege);
+        String param = (parameter == null || parameter.isEmpty()) ? "*" : parameter;
+        Map<String, String> r = new LinkedHashMap<>();
+        if (TEMP_TABLE.contains(p)) {
+            r.put(RES_DATABASE, "*");
+            r.put(RES_TABLE, "*");
+            r.put(RES_COLUMN, "*");
+            return r;
+        }
+        switch (getResourceType(privilege, database, table, column)) {
+            case RES_GLOBAL:
+                r.put(RES_GLOBAL, "*");
+                return r;
+            case RES_STORAGE_TYPE:
+                r.put(RES_STORAGE_TYPE, p.equals("SOURCES") ? "*" : p);
+                return r;
+            case RES_NAMED_COLLECTION:
+                r.put(RES_NAMED_COLLECTION, param);
+                return r;
+            case RES_TABLE_ENGINE:
+                r.put(RES_TABLE_ENGINE, param);
+                return r;
+            default:
+                if (database == null || database.isEmpty()) return null;
+                r.put(RES_DATABASE, database);
+                if (table != null && !table.isEmpty()) {
+                    r.put(RES_TABLE, table);
+                    if (column != null && !column.isEmpty()) r.put(RES_COLUMN, column);
+                }
+                return r;
+        }
     }
 }

@@ -3,6 +3,7 @@ package com.acceldata.clickhouse.ranger;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -11,13 +12,14 @@ import java.util.logging.Logger;
  * Wire protocol logic, independent of sockets (so it can be tested without a network).
  *
  * One request per line, fields separated by TAB:
- *   CHECK \t user \t privileges \t database \t table \t column [\t groups]
+ *   CHECK \t user \t privileges \t database \t table \t column [\t groups [\t parameter]]
  *   PING
  *   REFRESH
  *
  *   privileges : comma-separated ClickHouse privilege names, e.g. "SELECT" or "ALTER UPDATE,ALTER DELETE"
  *   database/table/column : empty = not specified
  *   groups     : optional comma-separated group names (empty/missing = let the agent resolve)
+ *   parameter  : optional object name for parameterized privileges (table engine, named collection)
  *
  * One response line:
  *   ALLOW
@@ -67,9 +69,9 @@ public final class RequestHandler {
         String table = emptyToNull(f[4]);
         String column = emptyToNull(f[5]);
         Set<String> groups = f.length > 6 ? parseGroups(f[6]) : null;
+        String parameter = f.length > 7 ? emptyToNull(f[7]) : null;
 
         if (user.isEmpty()) return deny("user required");
-        if (database == null) return deny("database required (MVP: global-level checks are not supported)");
         if (table == null && column != null) return deny("column given without table");
 
         List<String> accessTypes = PrivilegeMapper.mapAll(privileges);
@@ -77,9 +79,16 @@ public final class RequestHandler {
             decision(user, privileges, database, table, column, "DENY(unmapped)");
             return deny("privilege not supported: " + privileges);
         }
-        for (String accessType : accessTypes) {
-            if (!checker.isAllowed(user, groups, accessType, database, table, column)) {
-                decision(user, privileges, database, table, column, "DENY(" + accessType + ")");
+        String[] names = privileges.split(",", -1);
+        for (int i = 0; i < accessTypes.size(); i++) {
+            String accessType = accessTypes.get(i);
+            Map<String, String> resource = PrivilegeMapper.buildResource(names[i], database, table, column, parameter);
+            if (resource == null) {
+                decision(user, privileges, database, table, column, "DENY(no database)");
+                return deny("privilege requires a database or table: " + names[i].trim());
+            }
+            if (!checker.isAllowed(user, groups, accessType, resource)) {
+                decision(user, privileges, database, table, column, "DENY(" + accessType + " " + resource + ")");
                 return deny("denied by Ranger: " + accessType);
             }
         }

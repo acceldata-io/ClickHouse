@@ -107,7 +107,11 @@ public class AgentMain {
                         String user = t[1], access = t[2], db = t[3];
                         String table = t.length > 4 ? t[4] : null;
                         String column = t.length > 5 ? t[5] : null;
-                        boolean ok = authorizer.isAllowed(user, null, access, db, table, column);
+                        java.util.Map<String, String> res = new java.util.LinkedHashMap<>();
+                        res.put(PrivilegeMapper.RES_DATABASE, db);
+                        if (table != null) res.put(PrivilegeMapper.RES_TABLE, table);
+                        if (column != null) res.put(PrivilegeMapper.RES_COLUMN, column);
+                        boolean ok = authorizer.isAllowed(user, null, access, res);
                         System.out.println(ok ? "ALLOW" : "DENY");
                         break;
                     }
