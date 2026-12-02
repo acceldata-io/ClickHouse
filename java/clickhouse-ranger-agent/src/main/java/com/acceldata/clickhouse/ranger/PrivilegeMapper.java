@@ -97,6 +97,26 @@ public final class PrivilegeMapper {
     // All SYSTEM* privileges start with "SYSTEM"
     private static final String SYSTEM_PREFIX = "SYSTEM";
 
+    // Tables ClickHouse grants SELECT on to every user. Source of truth: src/Access/ContextAccess.cpp,
+    // addImplicitAccessRights(), array always_accessible_tables. Keep this list identical to it (20 names).
+    // Ranger replaces the grant decision, so this implicit grant is reproduced here and never sent to Ranger.
+    // (rewritten to SELECT ... FROM system.tables / system.databases). User-dependent tables (users, roles, row_policies, settings_profiles, quotas, ...) and query_log are deliberately NOT listed.
+    private static final String SYSTEM_DATABASE = "system";
+    private static final Set<String> IMPLICIT_SELECT_SYSTEM_TABLES = Set.of(
+        "one", "contributors", "licenses", "time_zones", "collations", "formats", "privileges",
+        "data_type_families", "database_engines", "table_engines", "table_functions",
+        "aggregate_function_combinators", "functions",
+        "databases", "tables", "columns", "settings", "current_roles", "enabled_roles", "quota_usage");
+
+    /**
+     * True for SELECT on an always-accessible system table (any column). Database and table are compared
+     * exactly (case-sensitive, as in ClickHouse). Only SELECT qualifies; everything else goes to Ranger.
+     */
+    public static boolean isImplicitSelect(String privilege, String database, String table) {
+        return privilege != null && normalize(privilege).equals("SELECT")
+            && SYSTEM_DATABASE.equals(database) && table != null && IMPLICIT_SELECT_SYSTEM_TABLES.contains(table);
+    }
+
     static String normalize(String name) {
         return name.trim().toUpperCase(Locale.ROOT).replaceAll("\\s+", "_");
     }

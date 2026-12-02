@@ -96,6 +96,27 @@ public class ProtocolSelfTest {
             eq("no-db " + c[0], "ALLOW", r);
             eq("no-db resource " + c[0], Arrays.asList(c[2]), f.resources);
         }
+        // implicit SELECT on allowlisted system tables: never reaches Ranger (user "nobody" has no policy)
+        f.calls.clear();
+        for (String t : new String[]{"one", "contributors", "licenses", "time_zones", "collations", "formats", "privileges",
+                "data_type_families", "database_engines", "table_engines", "table_functions",
+                "aggregate_function_combinators", "functions", "databases",
+                "tables", "columns", "settings", "current_roles", "enabled_roles", "quota_usage"})
+            eq("implicit system." + t, "ALLOW", h.handle("CHECK\tnobody\tSELECT\tsystem\t" + t + "\t"));
+        eq("implicit column-level", "ALLOW", h.handle("CHECK\tnobody\tSELECT\tsystem\ttables\tname"));
+        eq("implicit: Ranger not called", 0, f.calls.size());
+        String[] notImplicit = {"query_log", "users", "roles", "row_policies", "settings_profiles", "quotas",
+                "masking_policies", "user_query_log", "jemalloc_bins", "zookeeper", "Tables",
+                "disk_types", "dictionary_layouts", "completions"};
+        for (String t : notImplicit)
+            eq("not implicit system." + t, "DENY\tdenied by Ranger: select", h.handle("CHECK\tnobody\tSELECT\tsystem\t" + t + "\t"));
+        eq("INSERT system.one goes to Ranger", "DENY\tdenied by Ranger: insert", h.handle("CHECK\tnobody\tINSERT\tsystem\tone\t"));
+        eq("ALTER UPDATE system.tables goes to Ranger", "DENY\tdenied by Ranger: update", h.handle("CHECK\tnobody\tALTER UPDATE\tsystem\ttables\t"));
+        eq("other db same table name", "DENY\tdenied by Ranger: select", h.handle("CHECK\tnobody\tSELECT\tSystem\tone\t"));
+        eq("information_schema untouched", "DENY\tdenied by Ranger: select", h.handle("CHECK\tnobody\tSELECT\tinformation_schema\ttables\t"));
+        eq("system db-level select goes to Ranger", "DENY\tdenied by Ranger: select", h.handle("CHECK\tnobody\tSELECT\tsystem\t\t"));
+        eq("mixed: implicit + denied", "DENY\tdenied by Ranger: insert", h.handle("CHECK\tnobody\tSELECT,INSERT\tsystem\tone\t"));
+        eq("mixed: implicit + allowed", "ALLOW", h.handle("CHECK\tclickhouse\tSELECT,INSERT\tsystem\tone\t"));
         f.resources.clear();
         eq("table function s3(): temp table + S3", "ALLOW", h.handle("CHECK\tclickhouse\tCREATE TEMPORARY TABLE,S3\t\t\t"));
         eq("table function resources", Arrays.asList("create {database=*, table=*, column=*}", "source {storage-type=S3}"), f.resources);

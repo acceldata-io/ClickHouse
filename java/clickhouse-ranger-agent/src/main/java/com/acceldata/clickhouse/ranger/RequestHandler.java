@@ -80,8 +80,11 @@ public final class RequestHandler {
             return deny("privilege not supported: " + privileges);
         }
         String[] names = privileges.split(",", -1);
+        boolean allImplicit = true;
         for (int i = 0; i < accessTypes.size(); i++) {
             String accessType = accessTypes.get(i);
+            if (PrivilegeMapper.isImplicitSelect(names[i], database, table)) continue;   // natively granted to everyone
+            allImplicit = false;
             Map<String, String> resource = PrivilegeMapper.buildResource(names[i], database, table, column, parameter);
             if (resource == null) {
                 decision(user, privileges, database, table, column, "DENY(no database)");
@@ -92,7 +95,7 @@ public final class RequestHandler {
                 return deny("denied by Ranger: " + accessType);
             }
         }
-        decision(user, privileges, database, table, column, "ALLOW");
+        decision(user, privileges, database, table, column, allImplicit ? "ALLOW(implicit)" : "ALLOW");
         return "ALLOW";
     }
 
