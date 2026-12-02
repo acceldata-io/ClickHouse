@@ -681,11 +681,23 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
             // Get leaf privileges
             auto keywords = flags.toKeywords();
 
+            // With table_engines_require_grant=false, native grants TABLE_ENGINE implicitly (non-source engines only), which the Ranger branch would skip, so apply it here.
+            // TODO: source engines (S3, URL, Kafka, ...) still go to Ranger as `create` on table_engine; map them to the `source` privilege like native.
+            const bool implicit_table_engine = flags == AccessType::TABLE_ENGINE
+                && !access_control->doesTableEnginesRequireGrant()
+                && acs->isGranted(flags, args...);
+
             // Check each privilege with Ranger
             granted = true;
 
+            if (implicit_table_engine)
+            {
+                LOG_DEBUG(::getLogger("ContextAccess"),
+                    "Ranger check: user={}, TABLE_ENGINE implicit (table_engines_require_grant=false), engine={}",
+                    current_user, parameter_str);
+            }
             // If no columns specified, check at table level
-            if (element.columns.empty())
+            else if (element.columns.empty())
             {
                 for (const auto & privilege : keywords)
                 {
