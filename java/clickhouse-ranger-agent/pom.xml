@@ -34,6 +34,17 @@
       <version>${hadoop.version}</version>
     </dependency>
     <dependency>
+      <groupId>org.apache.hadoop</groupId>
+      <artifactId>hadoop-hdfs-client</artifactId>
+      <version>${hadoop.version}</version>
+      <exclusions>
+        <exclusion><groupId>com.squareup.okhttp3</groupId><artifactId>okhttp</artifactId></exclusion>
+        <exclusion><groupId>com.squareup.okio</groupId><artifactId>okio-jvm</artifactId></exclusion>
+        <exclusion><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib</artifactId></exclusion>
+        <exclusion><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib-common</artifactId></exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
       <groupId>org.slf4j</groupId>
       <artifactId>slf4j-simple</artifactId>
       <version>2.0.9</version>
@@ -59,6 +70,7 @@
             <goals><goal>shade</goal></goals>
             <configuration>
               <transformers>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                   <mainClass>com.acceldata.clickhouse.ranger.AgentMain</mainClass>
                 </transformer>
