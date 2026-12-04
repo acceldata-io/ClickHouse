@@ -4,10 +4,14 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+
+import javax.security.auth.login.AppConfigurationEntry;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.security.UserGroupInformation;
@@ -47,9 +51,13 @@ public class AgentMain {
             + (principal != null ? " principal=" + principal : "")
             + (keytab != null ? " keytab=<set>" : ""));
 
-        // 2) Must be first: configure Hadoop security BEFORE any Ranger/Hadoop object is created,
+        // 2) Configure Hadoop security BEFORE any Ranger/Hadoop object is created,
         //    otherwise the login user can get cached as SIMPLE.
         loginIfKerberos(principal, keytab);
+
+        //    Ranger's Solr audit reads a JAAS "Client" section from the JVM-wide
+        //    login configuration. This agent is a standalone JVM, so provide it here (before authorizer.init()).
+        registerJaasClientSection(principal, keytab);
 
         // 3) Ranger plugin
         ClickHouseAuthorizer authorizer = new ClickHouseAuthorizer();
@@ -128,6 +136,61 @@ public class AgentMain {
                 System.out.println("DENY (error: " + e + ")");   // any error is a deny
             }
         }
+    }
+
+    /**
+     * Register a JVM-wide JAAS "Client" section (Krb5LoginModule with the agent keytab/principal) so that
+     * ZooKeeper client SASL used by Ranger's Solr audit can authenticate. Only when Kerberos is enabled and
+     * both principal and keytab are set. An existing "Client" section is kept; other sections are delegated
+     * to the existing configuration.
+     */
+    private static void registerJaasClientSection(String principal, String keytab) {
+        if (principal == null || principal.isEmpty() || keytab == null || keytab.isEmpty()
+                || !UserGroupInformation.isSecurityEnabled()) {
+            return;
+        }
+
+        javax.security.auth.login.Configuration existing = null;
+        try {
+            existing = javax.security.auth.login.Configuration.getConfiguration();
+        } catch (Exception e) {
+            existing = null;
+        }
+
+        if (existing != null && existing.getAppConfigurationEntry("Client") != null) {
+            System.out.println("INFO: JAAS 'Client' section already defined; keeping it");
+            return;
+        }
+
+        final javax.security.auth.login.Configuration base = existing;
+        Map<String, String> options = new HashMap<>();
+        options.put("useKeyTab", "true");
+        options.put("storeKey", "true");
+        options.put("useTicketCache", "false");
+        options.put("keyTab", keytab);
+        options.put("principal", principal);
+        final AppConfigurationEntry[] clientEntry = new AppConfigurationEntry[] {
+            new AppConfigurationEntry("com.sun.security.auth.module.Krb5LoginModule",
+                AppConfigurationEntry.LoginModuleControlFlag.REQUIRED, options)
+        };
+
+        javax.security.auth.login.Configuration.setConfiguration(new javax.security.auth.login.Configuration() {
+            @Override
+            public AppConfigurationEntry[] getAppConfigurationEntry(String name) {
+                if ("Client".equals(name)) {
+                    return clientEntry;
+                }
+                return base == null ? null : base.getAppConfigurationEntry(name);
+            }
+
+            @Override
+            public void refresh() {
+                if (base != null) {
+                    base.refresh();
+                }
+            }
+        });
+        System.out.println("INFO: Registered JAAS 'Client' section (Krb5LoginModule, agent keytab) for ZooKeeper/Solr audit");
     }
 
     /**
