@@ -42,7 +42,7 @@ If Kerberos is enabled (core-site.xml) and login fails, the agent exits instead 
     printf 'CHECK\tbob\tTRUNCATE\tdb1\tt1\t\n' | nc 127.0.0.1 9099               # unmapped -> DENY
 
 ## Protocol (one line in, one line out, TAB-separated)
-    CHECK  user  privileges  database  table  column  [groups]  -> ALLOW | DENY<TAB>reason
+    CHECK  user  privileges  database  table  column  [groups [parameter [clientIp]]]  -> ALLOW | DENY<TAB>reason
     PING -> PONG        REFRESH -> OK
 privileges = comma-separated ClickHouse privilege names; ALL must be allowed. Empty table/column = not given.
 Database is required (global-level checks are denied in the MVP). Unmapped privilege => DENY.

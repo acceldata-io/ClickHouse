@@ -86,6 +86,26 @@ namespace
     template <typename... OtherArgs>
     std::string_view getTableEngine(std::string_view arg1, const OtherArgs &...) { return arg1; }
 
+    /// IP of the original client for the Ranger audit event
+    String getClientIPForRanger(const ContextPtr & context)
+    {
+        if (!context)
+            return {};
+        const auto & client_info = context->getClientInfo();
+        for (const auto & address : {client_info.initial_address, client_info.current_address})
+        {
+            if (!address || address->family() == Poco::Net::SocketAddress::UNIX_LOCAL)
+                continue;
+            Poco::Net::IPAddress host = address->host();
+            if (host.isWildcard())
+                continue;
+            if (host.family() == Poco::Net::IPAddress::IPv6 && host.isIPv4Mapped())
+                host = Poco::Net::IPAddress(static_cast<const UInt8 *>(host.addr()) + 12, 4);
+            return host.toString();
+        }
+        return {};
+    }
+
     /// Check access via Ranger (database, table, column level)
     bool checkRangerSingle(
         RangerClient * ranger_client,
@@ -95,7 +115,8 @@ namespace
         const String & table,
         const String & column,
         String * reason_out = nullptr,
-        const String & parameter = {})
+        const String & parameter = {},
+        const String & client_ip = {})
     {
         if (!ranger_client || !ranger_client->isReady())
         {
@@ -104,7 +125,7 @@ namespace
             return false;
         }
 
-        return ranger_client->checkAccess(user_name, privilege, database, table, column, reason_out, parameter);
+        return ranger_client->checkAccess(user_name, privilege, database, table, column, reason_out, parameter, client_ip);
     }
 }
 
@@ -677,6 +698,7 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
             String db_str(element.database);
             String table_str(element.table);
             String parameter_str(element.parameter);
+            const String client_ip = getClientIPForRanger(context);
 
             // Get leaf privileges
             auto keywords = flags.toKeywords();
@@ -708,7 +730,7 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
                         current_user, privilege_str, db_str, table_str);
 
                     if (!checkRangerSingle(ranger_client, current_user, privilege_str,
-                                          db_str, table_str, "", nullptr, parameter_str))
+                                          db_str, table_str, "", nullptr, parameter_str, client_ip))
                     {
                         granted = false;
                         break;
@@ -732,7 +754,7 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
                             current_user, privilege_str, db_str, table_str, column_str);
 
                         if (!checkRangerSingle(ranger_client, current_user, privilege_str,
-                                              db_str, table_str, column_str, &reason))
+                                              db_str, table_str, column_str, &reason, {}, client_ip))
                         {
                             granted = false;
                             LOG_DEBUG(::getLogger("ContextAccess"),

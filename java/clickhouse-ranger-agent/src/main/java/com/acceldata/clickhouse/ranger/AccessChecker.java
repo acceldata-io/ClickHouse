@@ -12,9 +12,10 @@ public interface AccessChecker {
      * @param accessType Ranger access type (select, insert, update, delete, alter, create, drop, show)
      * @param resource   Ranger resource name -> value, e.g. {database=db1, table=t1} or {global=*}
      * @param groups     explicit groups, or null to let the implementation resolve them
+     * @param clientIp   IP address of the original client (audit only), or null if unknown
      * @return true only if Ranger explicitly allows; everything else is false (fail-closed)
      */
-    boolean isAllowed(String user, Set<String> groups, String accessType, Map<String, String> resource);
+    boolean isAllowed(String user, Set<String> groups, String accessType, Map<String, String> resource, String clientIp);
 
     /** Force a policy download now. */
     void refreshPolicies();

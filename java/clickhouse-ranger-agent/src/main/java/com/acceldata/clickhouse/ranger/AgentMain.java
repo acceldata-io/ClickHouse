@@ -119,7 +119,7 @@ public class AgentMain {
                         res.put(PrivilegeMapper.RES_DATABASE, db);
                         if (table != null) res.put(PrivilegeMapper.RES_TABLE, table);
                         if (column != null) res.put(PrivilegeMapper.RES_COLUMN, column);
-                        boolean ok = authorizer.isAllowed(user, null, access, res);
+                        boolean ok = authorizer.isAllowed(user, null, access, res, null);
                         System.out.println(ok ? "ALLOW" : "DENY");
                         break;
                     }

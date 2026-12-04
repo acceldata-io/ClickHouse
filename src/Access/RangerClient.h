@@ -32,6 +32,8 @@ public:
     /// privileges: comma-separated ClickHouse privilege names (e.g., "SELECT,INSERT")
     /// database/table/column: empty string if not specified (global-level checks have all three empty)
     /// parameter: object name for parameterized privileges (TABLE ENGINE ON <engine>, NAMED COLLECTION ON <nc>)
+    /// client_ip: IP address of the (original) client, without port/brackets; empty if unknown. Sent as the last,
+    ///            optional field of the CHECK line and used only for the Ranger audit event (cliIP).
     /// reason_out: filled with denial reason from agent if denied (optional)
     /// Thread-safe. Fail-closed: on error, returns false and fills reason_out.
     bool checkAccess(
@@ -41,7 +43,8 @@ public:
         const String & table,
         const String & column,
         String * reason_out = nullptr,
-        const String & parameter = {});
+        const String & parameter = {},
+        const String & client_ip = {});
 
     /// Ping the agent. Returns true if agent responds with PONG, false otherwise.
     bool ping();

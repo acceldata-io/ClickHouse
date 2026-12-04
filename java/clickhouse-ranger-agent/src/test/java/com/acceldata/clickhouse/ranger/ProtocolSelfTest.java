@@ -22,7 +22,9 @@ public class ProtocolSelfTest {
     static class Fake implements AccessChecker {
         List<String> calls = new ArrayList<>();
         List<String> resources = new ArrayList<>();
-        public boolean isAllowed(String user, Set<String> groups, String a, Map<String, String> res) {
+        List<String> ips = new ArrayList<>();
+        public boolean isAllowed(String user, Set<String> groups, String a, Map<String, String> res, String clientIp) {
+            ips.add(clientIp);
             String db = res.get("database"), t = res.get("table"), c = res.get("column");
             calls.add(user + "/" + a + "/" + db + "/" + t + "/" + c + "/" + groups);
             resources.add(a + " " + res);
@@ -130,6 +132,27 @@ public class ProtocolSelfTest {
         h.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\tc1\tg1, g2");
         eq("groups passed", 1, f.calls.size());
         eq("call content", true, f.calls.get(0).startsWith("clickhouse/select/db1/t1/c1/[") && f.calls.get(0).contains("g1") && f.calls.get(0).contains("g2"));
+
+        // optional trailing clientIp field: CHECK user priv db table col groups parameter clientIp
+        f.ips.clear();
+        eq("clientIp IPv4", "ALLOW", h.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\tc1\t\t\t10.1.2.3"));
+        eq("clientIp IPv4 passed", "10.1.2.3", f.ips.get(0));
+        f.ips.clear();
+        eq("clientIp IPv6", "ALLOW", h.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\tc1\t\t\t2001:db8::1"));
+        eq("clientIp IPv6 passed", "2001:db8::1", f.ips.get(0));
+        h.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\t\t\t\t::1");
+        eq("clientIp IPv6 loopback passed", "::1", f.ips.get(1));
+        f.ips.clear();
+        eq("clientIp empty", "ALLOW", h.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\tc1\t\t\t"));
+        eq("clientIp empty => null", Arrays.asList((String) null), f.ips);
+        f.ips.clear();
+        eq("old 6-field line", "ALLOW", h.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\t"));
+        eq("old 8-field line", "ALLOW", h.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\tc1\tg1\t"));
+        eq("old lines => no client ip", Arrays.asList((String) null, (String) null), f.ips);
+        f.ips.clear(); f.resources.clear();
+        eq("clientIp does not shift parameter", "ALLOW", h.handle("CHECK\tclickhouse\tTABLE ENGINE\t\t\t\t\tMemory\t192.168.0.7"));
+        eq("parameter still parsed", Arrays.asList("create {table_engine=Memory}"), f.resources);
+        eq("parameter case clientIp", "192.168.0.7", f.ips.get(0));
 
         // server over a real socket
         try (IpcServer srv = new IpcServer(h, "127.0.0.1", 0, 4, 2000)) {

@@ -157,7 +157,8 @@ bool RangerClient::checkAccess(
     const String & table,
     const String & column,
     String * reason_out,
-    const String & parameter)
+    const String & parameter,
+    const String & client_ip)
 {
     // Before READY, deny everything
     if (!isReady())
@@ -177,6 +178,7 @@ bool RangerClient::checkAccess(
         sanitizeField(table, "table");
         sanitizeField(column, "column");
         sanitizeField(parameter, "parameter");
+        sanitizeField(client_ip, "client_ip");
     }
     catch (const Exception & e)
     {
@@ -186,9 +188,11 @@ bool RangerClient::checkAccess(
         return false;
     }
 
-    // Build request: CHECK\tuser\tprivileges\tdatabase\ttable\tcolumn\tgroups\tparameter
+    // Build request: CHECK\tuser\tprivileges\tdatabase\ttable\tcolumn\tgroups\tparameter\tclient_ip
     // Missing database/table/column are sent as empty strings (never dropped); groups is left empty.
-    String request = "CHECK\t" + user + "\t" + privileges + "\t" + database + "\t" + table + "\t" + column + "\t\t" + parameter;
+    // client_ip is the optional last field: always present (empty when unknown) so later fields keep their position.
+    String request = "CHECK\t" + user + "\t" + privileges + "\t" + database + "\t" + table + "\t" + column + "\t\t" + parameter
+        + "\t" + client_ip;
 
     std::lock_guard lock(mutex);
 

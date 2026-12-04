@@ -12,7 +12,7 @@ import java.util.logging.Logger;
  * Wire protocol logic, independent of sockets (so it can be tested without a network).
  *
  * One request per line, fields separated by TAB:
- *   CHECK \t user \t privileges \t database \t table \t column [\t groups [\t parameter]]
+ *   CHECK \t user \t privileges \t database \t table \t column [\t groups [\t parameter [\t clientIp]]]
  *   PING
  *   REFRESH
  *
@@ -20,6 +20,8 @@ import java.util.logging.Logger;
  *   database/table/column : empty = not specified
  *   groups     : optional comma-separated group names (empty/missing = let the agent resolve)
  *   parameter  : optional object name for parameterized privileges (table engine, named collection)
+ *   clientIp   : optional IP of the original client, no port/brackets (audit only); empty/missing = unknown.
+ *                Trailing fields keep a fixed position, so an unknown value is sent empty, never dropped.
  *
  * One response line:
  *   ALLOW
@@ -70,6 +72,7 @@ public final class RequestHandler {
         String column = emptyToNull(f[5]);
         Set<String> groups = f.length > 6 ? parseGroups(f[6]) : null;
         String parameter = f.length > 7 ? emptyToNull(f[7]) : null;
+        String clientIp = f.length > 8 ? emptyToNull(f[8].trim()) : null;
 
         if (user.isEmpty()) return deny("user required");
         if (table == null && column != null) return deny("column given without table");
@@ -90,7 +93,7 @@ public final class RequestHandler {
                 decision(user, privileges, database, table, column, "DENY(no database)");
                 return deny("privilege requires a database or table: " + names[i].trim());
             }
-            if (!checker.isAllowed(user, groups, accessType, resource)) {
+            if (!checker.isAllowed(user, groups, accessType, resource, clientIp)) {
                 decision(user, privileges, database, table, column, "DENY(" + accessType + " " + resource + ")");
                 return deny("denied by Ranger: " + accessType);
             }

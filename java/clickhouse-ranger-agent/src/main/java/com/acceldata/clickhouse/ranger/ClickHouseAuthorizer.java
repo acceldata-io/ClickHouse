@@ -46,9 +46,10 @@ public class ClickHouseAuthorizer implements AccessChecker {
      * @param resource   resource name -> value as in the service def (database/table/column, storage-type,
      *                   named_collection, table_engine, global); only the given names are set
      * @param groups     explicit groups, or null to resolve through Hadoop UserGroupInformation
+     * @param clientIp   original client IP for the audit event (cliIP), or null
      */
     @Override
-    public boolean isAllowed(String user, Set<String> groups, String accessType, Map<String, String> resource0) {
+    public boolean isAllowed(String user, Set<String> groups, String accessType, Map<String, String> resource0, String clientIp) {
         RangerAccessResourceImpl resource = new RangerAccessResourceImpl();
         for (Map.Entry<String, String> e : resource0.entrySet()) {
             if (e.getValue() != null) resource.setValue(e.getKey(), e.getValue());
@@ -57,6 +58,7 @@ public class ClickHouseAuthorizer implements AccessChecker {
         Set<String> userGroups = groups != null ? groups : resolveGroups(user);
         RangerAccessRequestImpl request =
             new RangerAccessRequestImpl(resource, accessType, user, userGroups, null);
+        if (clientIp != null) request.setClientIPAddress(clientIp);
 
         RangerAccessResult result = plugin.isAccessAllowed(request);
         // No matching policy => result is null or not allowed => deny (fail-closed).
