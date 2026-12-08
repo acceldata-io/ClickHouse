@@ -5,7 +5,10 @@
 #include <IO/WriteBufferFromPocoSocket.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
+#include <Poco/Exception.h>
+#include <Poco/Net/NetException.h>
 #include <Poco/Timespan.h>
+#include <chrono>
 #include <string>
 #include <string_view>
 
@@ -26,108 +29,172 @@ RangerClient::RangerClient(const Config & config_)
 RangerClient::~RangerClient()
 {
     std::lock_guard lock(mutex);
-    socket.reset();
+    idle_connections.clear();
 }
 
-bool RangerClient::connectImpl()
+void RangerClient::dropIdleConnectionsLocked()
 {
+    open_connections -= idle_connections.size();
+    idle_connections.clear();
+    connection_released.notify_all();
+}
+
+std::unique_ptr<Poco::Net::StreamSocket> RangerClient::acquireConnection(bool & reused)
+{
+    Config cfg;
+    {
+        std::unique_lock lock(mutex);
+        const bool have_slot = connection_released.wait_for(
+            lock,
+            std::chrono::milliseconds(config.receive_timeout_ms),
+            [&] { return !idle_connections.empty() || open_connections < config.max_connections; });
+        if (!have_slot)
+        {
+            LOG_WARNING(getLogger("RangerClient"), "No free connection to the Ranger agent (max_connections={})", config.max_connections);
+            return nullptr;
+        }
+
+        if (!idle_connections.empty())
+        {
+            auto connection = std::move(idle_connections.back());
+            idle_connections.pop_back();
+            reused = true;
+            return connection;
+        }
+
+        ++open_connections;   // reserve the slot, connect outside the lock
+        cfg = config;
+    }
+
+    reused = false;
     try
     {
-        Poco::Net::SocketAddress address(config.host, config.port);
-        auto new_socket = std::make_unique<Poco::Net::StreamSocket>();
-
-        new_socket->connect(address, Poco::Timespan(config.connect_timeout_ms * 1000)); // microseconds
-        new_socket->setReceiveTimeout(Poco::Timespan(config.receive_timeout_ms * 1000));
-        new_socket->setSendTimeout(Poco::Timespan(config.send_timeout_ms * 1000));
-        new_socket->setNoDelay(true); // TCP_NODELAY
-
-        socket = std::move(new_socket);
-        LOG_DEBUG(getLogger("RangerClient"), "Connected to Ranger agent at {}:{}", config.host, config.port);
-        return true;
+        Poco::Net::SocketAddress address(cfg.host, cfg.port);
+        auto connection = std::make_unique<Poco::Net::StreamSocket>();
+        connection->connect(address, Poco::Timespan(cfg.connect_timeout_ms * 1000)); // microseconds
+        connection->setReceiveTimeout(Poco::Timespan(cfg.receive_timeout_ms * 1000));
+        connection->setSendTimeout(Poco::Timespan(cfg.send_timeout_ms * 1000));
+        connection->setNoDelay(true); // TCP_NODELAY
+        LOG_DEBUG(getLogger("RangerClient"), "Connected to Ranger agent at {}:{}", cfg.host, cfg.port);
+        return connection;
     }
     catch (const Poco::Exception & e)
     {
         LOG_WARNING(getLogger("RangerClient"), "Failed to connect to Ranger agent: {}", e.displayText());
-        socket.reset();
-        return false;
+        std::lock_guard lock(mutex);
+        --open_connections;
+        dropIdleConnectionsLocked();   // the agent is not reachable, pooled connections are dead too
+        connection_released.notify_one();
+        return nullptr;
     }
 }
 
-bool RangerClient::reconnectImpl()
+void RangerClient::releaseConnection(std::unique_ptr<Poco::Net::StreamSocket> connection)
 {
-    socket.reset();
-    return connectImpl();
+    std::lock_guard lock(mutex);
+    idle_connections.push_back(std::move(connection));
+    connection_released.notify_one();
+}
+
+void RangerClient::discardConnection(std::unique_ptr<Poco::Net::StreamSocket> connection)
+{
+    connection.reset();
+    std::lock_guard lock(mutex);
+    --open_connections;
+    connection_released.notify_one();
+}
+
+RangerClient::IoResult RangerClient::exchange(Poco::Net::StreamSocket & connection, const String & request, String & response_out)
+{
+    try
+    {
+        const String request_line = request + "\n";
+        size_t sent_total = 0;
+        while (sent_total < request_line.size())
+        {
+            int sent = connection.sendBytes(request_line.data() + sent_total, static_cast<int>(request_line.size() - sent_total));
+            if (sent <= 0)
+                return IoResult::Closed;
+            sent_total += sent;
+        }
+
+        // Read the response line with plain recv (no ReadBuffer), stop as soon as '\n' is seen.
+        char buffer[4096];
+        response_out.clear();
+        size_t newline_pos = String::npos;
+        while ((newline_pos = response_out.find('\n')) == String::npos)
+        {
+            int received = connection.receiveBytes(buffer, sizeof(buffer));
+            if (received <= 0)
+                return IoResult::Closed;   // closed before a complete response line
+            response_out.append(buffer, received);
+        }
+
+        // Exactly one line per request. Anything after it means the stream is out of sync: never reuse it.
+        if (newline_pos + 1 != response_out.size())
+            return IoResult::Error;
+
+        response_out.resize(newline_pos);
+        while (!response_out.empty() && response_out.back() == '\r')
+            response_out.pop_back();
+        return IoResult::Ok;
+    }
+    catch (const Poco::TimeoutException & e)
+    {
+        LOG_WARNING(getLogger("RangerClient"), "Timeout talking to Ranger agent: {} (partial: '{}')", e.displayText(), response_out);
+        return IoResult::Timeout;
+    }
+    catch (const Poco::Net::ConnectionResetException &)
+    {
+        return IoResult::Closed;
+    }
+    catch (const Poco::Net::ConnectionAbortedException &)
+    {
+        return IoResult::Closed;
+    }
+    catch (const Poco::Exception & e)
+    {
+        LOG_WARNING(getLogger("RangerClient"), "Communication error with Ranger agent: {} (partial: '{}')", e.displayText(), response_out);
+        return IoResult::Error;
+    }
 }
 
 bool RangerClient::sendRequestImpl(const String & request, String & response_out)
 {
-    if (!socket)
+    for (int attempt = 0; attempt < 2; ++attempt)
     {
-        if (!connectImpl())
+        bool reused = false;
+        auto connection = acquireConnection(reused);
+        if (!connection)
             return false;
-    }
 
-    String partial_response;
-
-    try
-    {
-        // Send request (plain socket write, not WriteBuffer)
-        String request_line = request + "\n";
-        int sent = socket->sendBytes(request_line.data(), request_line.size());
-        if (sent != static_cast<int>(request_line.size()))
+        const IoResult result = exchange(*connection, request, response_out);
+        if (result == IoResult::Ok)
         {
-            throw Exception(ErrorCodes::NETWORK_ERROR,
-                "Failed to send complete request to Ranger agent");
+            releaseConnection(std::move(connection));
+            return true;
         }
 
-        // Read response line by line using plain recv (no ReadBuffer!)
-        // Stop as soon as we see '\n' - do NOT poll again after that
-        char buffer[4096];
+        discardConnection(std::move(connection));
         response_out.clear();
 
-        while (true)
+        // A pooled connection the agent closed while it was idle (send fails with EPIPE/reset, or EOF instead of an
+        // answer) is not an error of this request: it was not answered, and CHECK/PING/REFRESH are idempotent, so
+        // repeat it once on a fresh connection. A timeout is never retried (it would double the latency and the agent
+        // may still be working on it) => deny.
+        if (result != IoResult::Timeout && reused && attempt == 0)
         {
-            // Check if we already have '\n' in accumulated response
-            if (response_out.find('\n') != String::npos)
-                break;
-
-            // Read more bytes (this will block with socket timeout)
-            int received = socket->receiveBytes(buffer, sizeof(buffer));
-            if (received <= 0)
             {
-                // Connection closed or error
-                partial_response = response_out;  // Save for logging
-                throw Exception(ErrorCodes::NETWORK_ERROR,
-                    "Agent closed connection before sending complete response");
+                std::lock_guard lock(mutex);
+                dropIdleConnectionsLocked();   // the others are most likely stale as well
             }
-
-            response_out.append(buffer, received);
+            continue;
         }
 
-        // Trim everything after (and including) '\n'
-        size_t newline_pos = response_out.find('\n');
-        if (newline_pos != String::npos)
-        {
-            response_out.resize(newline_pos);
-        }
-
-        // Also trim '\r' if present
-        while (!response_out.empty() && response_out.back() == '\r')
-            response_out.pop_back();
-
-        // Close connection after each request (no keep-alive)
-        socket.reset();
-
-        return true;
-    }
-    catch (const Poco::Exception & e)
-    {
-        LOG_WARNING(getLogger("RangerClient"),
-            "Communication error with Ranger agent: {} (partial: '{}')",
-            e.displayText(), partial_response.empty() ? response_out : partial_response);
-        socket.reset();
+        LOG_WARNING(getLogger("RangerClient"), "Communication error with Ranger agent (no usable response)");
         return false;
     }
+    return false;
 }
 
 void RangerClient::sanitizeField(const String & field, const String & field_name)
@@ -195,8 +262,6 @@ bool RangerClient::checkAccess(
     // client_ip is the optional last field: always present (empty when unknown) so later fields keep their position.
     String request = "CHECK\t" + user + "\t" + privileges + "\t" + database + "\t" + table + "\t" + column + "\t\t" + parameter
         + "\t" + client_ip;
-
-    std::lock_guard lock(mutex);
 
     String response;
     if (!sendRequestImpl(request, response))
@@ -320,11 +385,7 @@ void RangerClient::checkAccessBatch(
         const size_t count = end - begin;
 
         String response;
-        bool ok;
-        {
-            std::lock_guard lock(mutex);
-            ok = sendRequestImpl(request, response);
-        }
+        const bool ok = sendRequestImpl(request, response);
 
         if (!ok)
         {
@@ -367,8 +428,6 @@ void RangerClient::checkAccessBatch(
 
 bool RangerClient::ping()
 {
-    std::lock_guard lock(mutex);
-
     String response;
     if (!sendRequestImpl("PING", response))
         return false;

@@ -1,4 +1,5 @@
 #include <Access/AccessControl.h>
+#include <algorithm>
 #include <Access/MultipleAccessStorage.h>
 #include <Access/MemoryAccessStorage.h>
 #include <Access/ReplicatedAccessStorage.h>
@@ -328,6 +329,7 @@ void AccessControl::setupFromMainConfig(const Poco::Util::AbstractConfiguration 
         client_config.connect_timeout_ms = config_.getUInt("ranger.connect_timeout_ms", 2000);
         client_config.send_timeout_ms = config_.getUInt("ranger.send_timeout_ms", 2000);
         client_config.receive_timeout_ms = config_.getUInt("ranger.receive_timeout_ms", 2000);
+        client_config.max_connections = std::max<UInt32>(1, config_.getUInt("ranger.max_connections", 32));
 
         // Create RangerClient
         ranger_client = std::make_unique<RangerClient>(client_config);

@@ -203,6 +203,34 @@ public class ProtocolSelfTest {
                 eq("socket CRLF allow", "ALLOW", in.readLine());
                 eq("socket deny", "DENY\tdenied by Ranger: drop", in.readLine());
             }
+            // many requests on one persistent connection, from several connections at once (connection reuse)
+            {
+                final int clients = 8, rounds = 60;
+                final java.util.concurrent.atomic.AtomicInteger wrong = new java.util.concurrent.atomic.AtomicInteger();
+                Thread[] ts = new Thread[clients];
+                for (int i = 0; i < clients; i++) {
+                    ts[i] = new Thread(() -> {
+                        try (Socket s = new Socket("127.0.0.1", srv.getPort())) {
+                            OutputStream out = s.getOutputStream();
+                            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                            for (int r = 0; r < rounds; r++) {
+                                out.write(("CHECK\tclickhouse\tSELECT\tdb1\tt1\tc\n"
+                                    + "CHECK\tclickhouse\tDROP TABLE\tdb1\tsecret\t\n"
+                                    + "CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t\ta\tb\n").getBytes(StandardCharsets.UTF_8));
+                                out.flush();
+                                if (!"ALLOW".equals(in.readLine())) wrong.incrementAndGet();
+                                if (!"DENY\tdenied by Ranger: drop".equals(in.readLine())) wrong.incrementAndGet();
+                                if (!"BATCH\tAA".equals(in.readLine())) wrong.incrementAndGet();
+                            }
+                        } catch (IOException e) {
+                            wrong.incrementAndGet();
+                        }
+                    });
+                    ts[i].start();
+                }
+                for (Thread t : ts) t.join();
+                eq("concurrent persistent connections: every answer matches its request", 0, wrong.get());
+            }
             // oversize line: connection is dropped, never an ALLOW
             try (Socket s = new Socket("127.0.0.1", srv.getPort())) {
                 OutputStream out = s.getOutputStream();

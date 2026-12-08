@@ -4,6 +4,7 @@
 #include <vector>
 #include <mutex>
 #include <atomic>
+#include <condition_variable>
 #include <Poco/Net/StreamSocket.h>
 #include <Poco/Net/SocketAddress.h>
 #include <base/types.h>
@@ -12,7 +13,8 @@ namespace DB
 {
 
 /// Client for communicating with the Ranger authorization agent over TCP.
-/// Thread-safe, uses a single persistent connection with reconnect on failure.
+/// Thread-safe. Keeps a small pool of persistent connections (one request in flight per connection, no lock is held
+/// while connecting, sending or receiving) and reconnects on failure.
 /// Fail-closed: any error (timeout, disconnect, malformed response) => deny.
 class RangerClient
 {
@@ -24,6 +26,7 @@ public:
         UInt32 connect_timeout_ms = 2000;
         UInt32 send_timeout_ms = 2000;
         UInt32 receive_timeout_ms = 2000;
+        UInt32 max_connections = 32;
     };
 
     explicit RangerClient(const Config & config_);
@@ -77,27 +80,45 @@ public:
     {
         std::lock_guard lock(mutex);
         config.port = port_;
+        dropIdleConnectionsLocked();   // they belong to a previous agent instance, if any
         ready.store(true, std::memory_order_release);
     }
 
 private:
     Config config;
+
+    /// Protects only `config`, `idle_connections` and `open_connections`. Never held during network I/O.
     mutable std::mutex mutex;
-    std::unique_ptr<Poco::Net::StreamSocket> socket;
+    std::condition_variable connection_released;
+    std::vector<std::unique_ptr<Poco::Net::StreamSocket>> idle_connections;
+    size_t open_connections = 0;   /// idle + in use (+ being established)
+
     std::atomic<bool> ready{false};
     /// Cleared once if the agent answers "unknown command" to a batch request; then batches are sent as single checks.
     std::atomic<bool> batch_supported{true};
 
-    /// Connect to the agent. Must be called with mutex held.
-    /// Returns true on success, false on failure.
-    bool connectImpl();
+    enum class IoResult
+    {
+        Ok,
+        Timeout,   /// send/receive timed out: the connection state is unknown and it must be discarded
+        Closed,    /// peer closed or reset the connection (e.g. a pooled connection the agent closed when idle)
+        Error,     /// anything else, including a protocol violation (extra bytes after the response line)
+    };
 
-    /// Reconnect (close old, connect new). Must be called with mutex held.
-    bool reconnectImpl();
+    /// Takes an idle connection or opens a new one (without holding the lock). nullptr on failure or when no slot
+    /// frees up within receive_timeout_ms. `reused` tells whether the connection came from the pool.
+    std::unique_ptr<Poco::Net::StreamSocket> acquireConnection(bool & reused);
+    /// Returns a connection that completed a request/response exchange cleanly to the pool.
+    void releaseConnection(std::unique_ptr<Poco::Net::StreamSocket> connection);
+    /// Closes a connection (after any error: it must never be reused, a late reply would be read as the next answer).
+    void discardConnection(std::unique_ptr<Poco::Net::StreamSocket> connection);
+    void dropIdleConnectionsLocked();
 
-    /// Send a request line and receive a response line.
-    /// Must be called with mutex held.
-    /// Returns true if successful (response in response_out), false on error.
+    static IoResult exchange(Poco::Net::StreamSocket & connection, const String & request, String & response_out);
+
+    /// Send a request line and receive a response line on a pooled connection.
+    /// A stale pooled connection (closed by the agent) is retried once on a fresh connection; timeouts are never
+    /// retried. Returns true if successful (response in response_out), false on error (caller must deny).
     bool sendRequestImpl(const String & request, String & response_out);
 
     /// Sanitize a field: reject if contains tab or newline (injection risk).

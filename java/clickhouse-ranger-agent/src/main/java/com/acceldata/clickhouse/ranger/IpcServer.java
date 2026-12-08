@@ -21,6 +21,11 @@ import java.util.logging.Logger;
 /**
  * Minimal line-based TCP server (localhost only). Each connection may send many requests;
  * every request line gets exactly one response line.
+ *
+ * The ClickHouse client keeps a small pool of persistent connections and sends one request at a time on each.
+ * Every open connection occupies one worker thread until it is closed or idle for idleTimeoutMs, so
+ * maxConnections (agent.maxConnections, default 64) must stay above the client's ranger.max_connections
+ * (default 32); a connection beyond the pool size would wait in the executor queue and time out.
  * The transport is deliberately simple and hidden behind RequestHandler, so it can be swapped
  * (Unix socket, protobuf, ...) without touching the authorization logic.
  */
