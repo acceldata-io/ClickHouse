@@ -32,8 +32,20 @@ is controlled by `config.xml` (`ranger.enabled=true/false`), not at build time.
 ## Run
     java -cp conf:target/clickhouse-ranger-agent-0.1.0-SNAPSHOT.jar com.acceldata.clickhouse.ranger.AgentMain [--daemon]
 Options (-D): agent.host=127.0.0.1, agent.port=9099, agent.principal + agent.keytab (Kerberos keytab login;
-without them the kinit ticket cache is used), agent.log.decisions=true.
+without them the kinit ticket cache is used), agent.log.decisions (default false: one INFO line per decision).
 If Kerberos is enabled (core-site.xml) and login fails, the agent exits instead of silently using SIMPLE auth.
+
+## Logging
+The agent logs at WARN to stderr (`src/main/resources/logback.xml`, packaged in the jar); stdout is reserved for the
+`READY` line. DEBUG is expensive (~10 ms CPU per check in Ranger's debug paths), so keep it off in production.
+To debug, restart the agent with one of (e.g. in `ranger.agent.jvm_opts`):
+- `-DLOG_LEVEL=DEBUG` - root level, quick and noisy;
+- `-Dagent.log.decisions=true` - one INFO line per decision (`CHECK user=... -> ALLOW/DENY`), needs INFO to be visible
+  via java.util.logging (its default), independent of logback;
+- `-Dlogback.configurationFile=/path/logback.xml` - your own config, e.g. DEBUG only for
+  `org.apache.ranger.plugin.policyengine`. A `logback.xml` in `ranger.agent.conf_dir` also overrides the packaged one.
+Check which slf4j binding is active in a deployed jar: the agent prints "Actual binding is of type [...]" on stderr at
+start when several are on the classpath (`mvn dependency:tree | grep -E 'logback|slf4j|log4j'` shows them at build time).
 
 ## Test the IPC by hand (needs a running agent)
     printf 'PING\n' | nc 127.0.0.1 9099

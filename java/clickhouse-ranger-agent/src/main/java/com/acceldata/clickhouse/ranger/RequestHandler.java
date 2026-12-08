@@ -34,7 +34,7 @@ import java.util.logging.Logger;
 public final class RequestHandler {
     private static final Logger LOG = Logger.getLogger(RequestHandler.class.getName());
     private static final boolean LOG_DECISIONS =
-        Boolean.parseBoolean(System.getProperty("agent.log.decisions", "true"));
+        Boolean.parseBoolean(System.getProperty("agent.log.decisions", "false"));
 
     private final AccessChecker checker;
 
