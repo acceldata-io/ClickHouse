@@ -13,8 +13,17 @@ import java.util.logging.Logger;
  *
  * One request per line, fields separated by TAB:
  *   CHECK \t user \t privileges \t database \t table \t column [\t groups [\t parameter [\t clientIp]]]
+ *   CHECKB \t stopOnDeny \t user \t privileges \t database \t table \t groups \t parameter \t clientIp \t col1 [\t col2 ...]
  *   PING
  *   REFRESH
+ *
+ *   CHECKB (batch): same semantics as one CHECK per column, in a single round trip. All fields before the columns are
+ *   fixed-position (empty = missing); every following field is one column name (at least one, none may be empty).
+ *   stopOnDeny : "1" = stop evaluating at the first denied column (later columns are reported D without being
+ *                evaluated, so Ranger does not audit them); "0" = evaluate every column.
+ *   The response is "BATCH \t <one char per column, in request order>", A = allowed, D = denied.
+ *   A malformed batch is answered with a plain "DENY \t reason" line (= everything denied).
+ *   An agent that does not know CHECKB answers "DENY \t unknown command"; the client then falls back to CHECK.
  *
  *   privileges : comma-separated ClickHouse privilege names, e.g. "SELECT" or "ALTER UPDATE,ALTER DELETE"
  *   database/table/column : empty = not specified
@@ -54,6 +63,8 @@ public final class RequestHandler {
                     return "OK";
                 case "CHECK":
                     return check(f);
+                case "CHECKB":
+                    return checkBatch(f);
                 default:
                     return deny("unknown command");
             }
@@ -77,6 +88,45 @@ public final class RequestHandler {
         if (user.isEmpty()) return deny("user required");
         if (table == null && column != null) return deny("column given without table");
 
+        return evaluate(user, privileges, database, table, column, groups, parameter, clientIp);
+    }
+
+    /** CHECKB: one decision per column. Deny always wins: anything but an explicit allow is D. */
+    private String checkBatch(String[] f) {
+        // CHECKB stopOnDeny user privileges database table groups parameter clientIp col1...
+        if (f.length < 10) return deny("bad request: expected 10 or more fields");
+        boolean stopOnDeny = f[1].equals("1");
+        String user = f[2].trim();
+        String privileges = f[3];
+        String database = emptyToNull(f[4]);
+        String table = emptyToNull(f[5]);
+        Set<String> groups = parseGroups(f[6]);
+        String parameter = emptyToNull(f[7]);
+        String clientIp = emptyToNull(f[8].trim());
+
+        if (user.isEmpty()) return deny("user required");
+        if (table == null) return deny("table required for a column batch");
+
+        StringBuilder out = new StringBuilder("BATCH\t");
+        boolean denied = false;
+        for (int i = 9; i < f.length; i++) {
+            char r = 'D';
+            if (!(stopOnDeny && denied) && !f[i].isEmpty()) {
+                try {
+                    if ("ALLOW".equals(evaluate(user, privileges, database, table, f[i], groups, parameter, clientIp))) r = 'A';
+                } catch (Throwable t) {   // a failing column is a denied column, never an allow
+                    LOG.log(Level.WARNING, "batch column failed, denying", t);
+                }
+            }
+            if (r == 'D') denied = true;
+            out.append(r);
+        }
+        return out.toString();
+    }
+
+    /** Decision for one (privileges, resource): "ALLOW" or a "DENY\treason" line. All privileges must be allowed. */
+    private String evaluate(String user, String privileges, String database, String table, String column,
+                            Set<String> groups, String parameter, String clientIp) {
         List<String> accessTypes = PrivilegeMapper.mapAll(privileges);
         if (accessTypes == null) {
             decision(user, privileges, database, table, column, "DENY(unmapped)");

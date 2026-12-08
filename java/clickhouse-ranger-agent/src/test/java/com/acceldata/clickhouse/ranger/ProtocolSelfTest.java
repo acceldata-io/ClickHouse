@@ -154,6 +154,43 @@ public class ProtocolSelfTest {
         eq("parameter still parsed", Arrays.asList("create {table_engine=Memory}"), f.resources);
         eq("parameter case clientIp", "192.168.0.7", f.ips.get(0));
 
+        // CHECKB batch: one decision per column, same semantics as CHECK per column
+        {
+            Fake bf = new Fake() {
+                @Override public boolean isAllowed(String user, Set<String> groups, String a, Map<String, String> res, String clientIp) {
+                    super.isAllowed(user, groups, a, res, clientIp);
+                    return !"secret".equals(res.get("column")) && !user.equals("nobody");
+                }
+            };
+            RequestHandler bh = new RequestHandler(bf);
+            eq("batch all allowed", "BATCH\tAAA", bh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t\ta\tb\tc"));
+            bf.calls.clear();
+            eq("batch mixed keeps order", "BATCH\tADA", bh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t\ta\tsecret\tc"));
+            eq("batch evaluates every column", 3, bf.calls.size());
+            bf.calls.clear();
+            eq("batch stopOnDeny skips the rest", "BATCH\tADD", bh.handle("CHECKB\t1\tclickhouse\tSELECT\tdb1\tt1\t\t\t\ta\tsecret\tc"));
+            eq("batch stopOnDeny does not evaluate after deny", 2, bf.calls.size());
+            eq("batch single column", "BATCH\tA", bh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t\ta"));
+            eq("batch matches CHECK per column", bh.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\tsecret").startsWith("DENY") ? 'D' : 'A',
+                bh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t\tsecret").charAt(6));
+            eq("batch user denied", "BATCH\tDD", bh.handle("CHECKB\t0\tnobody\tSELECT\tdb1\tt1\t\t\t\ta\tb"));
+            eq("batch empty column => D", "BATCH\tAD", bh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t\ta\t"));
+            eq("batch no columns", true, bh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t").startsWith("DENY\tbad request"));
+            eq("batch no table", "DENY\ttable required for a column batch", bh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\t\t\t\t\ta"));
+            eq("batch no user", "DENY\tuser required", bh.handle("CHECKB\t0\t\tSELECT\tdb1\tt1\t\t\t\ta"));
+            eq("batch unmapped privilege => all D", "BATCH\tDD", bh.handle("CHECKB\t0\tclickhouse\tROLE ADMIN\tdb1\tt1\t\t\t\ta\tb"));
+            eq("batch no database => all D", "BATCH\tD", bh.handle("CHECKB\t0\tclickhouse\tSELECT\t\tt1\t\t\t\ta"));
+            eq("batch implicit system table", "BATCH\tAA", bh.handle("CHECKB\t0\tnobody\tSELECT\tsystem\ttables\t\t\t\tname\tdatabase"));
+            eq("batch backend exception => D", "BATCH\tDD", bh.handle("CHECKB\t0\tboom\tSELECT\tdb1\tt1\t\t\t\ta\tb"));
+            bf.ips.clear();
+            bh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t10.0.0.9\ta\tb");
+            eq("batch clientIp passed per column", Arrays.asList("10.0.0.9", "10.0.0.9"), bf.ips);
+            bf.calls.clear();
+            bh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\tg1,g2\t\t\ta");
+            eq("batch groups passed", true, bf.calls.get(0).contains("g1") && bf.calls.get(0).contains("g2"));
+            eq("old CHECK still works next to batch", "ALLOW", bh.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\ta"));
+        }
+
         // server over a real socket
         try (IpcServer srv = new IpcServer(h, "127.0.0.1", 0, 4, 2000)) {
             srv.start();

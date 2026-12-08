@@ -739,27 +739,33 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
             }
             else
             {
-                // Check each (privilege × column) combination
+                // Check each (privilege × column) combination: one batched IPC round trip per privilege.
+                // All columns must be allowed, so the agent may stop at the first denied one.
+                std::vector<String> column_strs;
+                column_strs.reserve(element.columns.size());
+                for (const auto & column : element.columns)
+                    column_strs.emplace_back(column);
+
+                std::vector<UInt8> column_allowed;
                 for (const auto & privilege : keywords)
                 {
                     String privilege_str(privilege);
 
-                    for (const auto & column : element.columns)
+                    LOG_DEBUG(::getLogger("ContextAccess"),
+                        "Ranger check: user={}, privilege={}, db={}.{}, columns={}",
+                        current_user, privilege_str, db_str, table_str, column_strs.size());
+
+                    ranger_client->checkAccessBatch(
+                        current_user, privilege_str, db_str, table_str, column_strs, column_allowed, /* stop_on_deny = */ true, {}, client_ip);
+
+                    for (size_t i = 0; i < column_strs.size(); ++i)
                     {
-                        String column_str(column);
-                        String reason;
-
-                        LOG_DEBUG(::getLogger("ContextAccess"),
-                            "Ranger check: user={}, privilege={}, db={}.{}, column={}",
-                            current_user, privilege_str, db_str, table_str, column_str);
-
-                        if (!checkRangerSingle(ranger_client, current_user, privilege_str,
-                                              db_str, table_str, column_str, &reason, {}, client_ip))
+                        if (!column_allowed[i])
                         {
                             granted = false;
                             LOG_DEBUG(::getLogger("ContextAccess"),
-                                "Ranger DENY: user={}, privilege={}, db={}.{}, column={} (Ranger: {})",
-                                current_user, privilege_str, db_str, table_str, column_str, reason);
+                                "Ranger DENY: user={}, privilege={}, db={}.{}, column={}",
+                                current_user, privilege_str, db_str, table_str, column_strs[i]);
                             break;
                         }
                     }
@@ -987,6 +993,41 @@ bool ContextAccess::isGranted(const ContextPtr & context, const AccessFlags & fl
 bool ContextAccess::isGranted(const ContextPtr & context, const AccessFlags & flags, std::string_view database, std::string_view table, const Strings & columns) const { return checkAccessImpl<false, false, false>(context, flags, database, table, columns); }
 bool ContextAccess::isGranted(const ContextPtr & context, const AccessRightsElement & element) const { return checkAccessImpl<false, false, false>(context, element); }
 bool ContextAccess::isGranted(const ContextPtr & context, const AccessRightsElements & elements) const { return checkAccessImpl<false, false, false>(context, elements); }
+
+std::vector<UInt8> ContextAccess::isGrantedForEachColumn(
+    const ContextPtr & context, const AccessFlags & flags, std::string_view database, std::string_view table, const Strings & columns) const
+{
+    auto one_by_one = [&]
+    {
+        std::vector<UInt8> result;
+        result.reserve(columns.size());
+        for (const auto & column : columns)
+            result.push_back(isGranted(context, flags, database, table, column) ? 1 : 0);
+        return result;
+    };
+
+    /// Only the Ranger SELECT path is batched. Everything else (native grants, full access, a dropped user, temporary
+    /// tables, Ranger not ready => fail-closed deny) keeps the exact per-column behavior, including exceptions.
+    if (columns.size() < 2 || !(flags == AccessType::SELECT) || params.full_access || user_was_dropped || !access_control->isRangerEnabled())
+        return one_by_one();
+
+    auto * ranger_client = access_control->getRangerClient();
+    if (!ranger_client || !ranger_client->isReady())
+        return one_by_one();
+
+    const String db = database.empty() ? params.current_database : String(database);
+    if (db == DatabaseCatalog::TEMPORARY_DATABASE)
+        return one_by_one();
+
+    const auto keywords = flags.toKeywords();
+    if (keywords.size() != 1)
+        return one_by_one();
+
+    std::vector<UInt8> result;
+    ranger_client->checkAccessBatch(
+        getUserName(), String(keywords[0]), db, String(table), columns, result, /* stop_on_deny = */ false, {}, getClientIPForRanger(context));
+    return result;
+}
 
 bool ContextAccess::hasGrantOption(const ContextPtr & context, const AccessFlags & flags) const { return checkAccessImpl<false, true, false>(context, flags); }
 bool ContextAccess::hasGrantOption(const ContextPtr & context, const AccessFlags & flags, std::string_view database) const { return checkAccessImpl<false, true, false>(context, flags, database); }

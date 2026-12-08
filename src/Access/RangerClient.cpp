@@ -6,6 +6,8 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Poco/Timespan.h>
+#include <string>
+#include <string_view>
 
 namespace DB
 {
@@ -240,6 +242,127 @@ bool RangerClient::checkAccess(
 
     logRequest(request, response, allowed);
     return allowed;
+}
+
+void RangerClient::checkAccessBatch(
+    const String & user,
+    const String & privileges,
+    const String & database,
+    const String & table,
+    const std::vector<String> & columns,
+    std::vector<UInt8> & allowed_out,
+    bool stop_on_deny,
+    const String & parameter,
+    const String & client_ip)
+{
+    allowed_out.assign(columns.size(), 0);   // deny unless the agent says otherwise
+    if (columns.empty() || !isReady())
+        return;
+
+    try
+    {
+        sanitizeField(user, "user");
+        sanitizeField(privileges, "privileges");
+        sanitizeField(database, "database");
+        sanitizeField(table, "table");
+        sanitizeField(parameter, "parameter");
+        sanitizeField(client_ip, "client_ip");
+    }
+    catch (const Exception & e)
+    {
+        LOG_WARNING(getLogger("RangerClient"), "Sanitization failed: {}", e.message());
+        return;
+    }
+
+    /// Only valid, non-empty column names are sent; the others stay denied (as the single check would deny them).
+    std::vector<size_t> to_send;
+    to_send.reserve(columns.size());
+    for (size_t i = 0; i < columns.size(); ++i)
+    {
+        const auto & column = columns[i];
+        if (!column.empty() && column.find('\t') == String::npos && column.find('\n') == String::npos)
+            to_send.push_back(i);
+    }
+
+    auto check_one_by_one = [&](size_t from)
+    {
+        for (size_t k = from; k < to_send.size(); ++k)
+        {
+            size_t i = to_send[k];
+            allowed_out[i] = checkAccess(user, privileges, database, table, columns[i], nullptr, parameter, client_ip) ? 1 : 0;
+            if (stop_on_deny && !allowed_out[i])
+                return;
+        }
+    };
+
+    if (!batch_supported.load(std::memory_order_acquire))
+    {
+        check_one_by_one(0);
+        return;
+    }
+
+    /// The agent bounds a request line at 64 KiB; stay well below it.
+    static constexpr size_t max_request_bytes = 32 * 1024;
+    const String prefix = String("CHECKB\t") + (stop_on_deny ? "1" : "0") + "\t" + user + "\t" + privileges + "\t" + database + "\t" + table
+        + "\t\t" + parameter + "\t" + client_ip;   // groups are left empty, like in checkAccess()
+
+    size_t begin = 0;
+    while (begin < to_send.size())
+    {
+        String request = prefix;
+        size_t end = begin;
+        while (end < to_send.size() && (end == begin || request.size() + 1 + columns[to_send[end]].size() <= max_request_bytes))
+        {
+            request += '\t';
+            request += columns[to_send[end]];
+            ++end;
+        }
+        const size_t count = end - begin;
+
+        String response;
+        bool ok;
+        {
+            std::lock_guard lock(mutex);
+            ok = sendRequestImpl(request, response);
+        }
+
+        if (!ok)
+        {
+            logRequest("CHECKB (" + std::to_string(count) + " columns of " + database + "." + table + ")", "(no response)", false);
+            return;   // remaining columns stay denied
+        }
+
+        if (response.starts_with("DENY\tunknown command"))
+        {
+            LOG_WARNING(getLogger("RangerClient"), "Ranger agent does not support batch checks, using single checks");
+            batch_supported.store(false, std::memory_order_release);
+            check_one_by_one(begin);
+            return;
+        }
+
+        constexpr std::string_view result_prefix = "BATCH\t";
+        if (!response.starts_with(result_prefix) || response.size() != result_prefix.size() + count)
+        {
+            LOG_WARNING(getLogger("RangerClient"), "Malformed batch response from Ranger agent: {}", response);
+            return;   // remaining columns stay denied
+        }
+
+        bool any_denied = false;
+        for (size_t k = 0; k < count; ++k)
+        {
+            const char r = response[result_prefix.size() + k];
+            if (r == 'A')
+                allowed_out[to_send[begin + k]] = 1;   // only an explicit 'A' allows
+            else
+                any_denied = true;
+        }
+        LOG_DEBUG(getLogger("RangerClient"), "Ranger batch: user={} privilege=[{}] {}.{} columns={} response=[{}]",
+            user, privileges, database, table, count, response);
+
+        if (stop_on_deny && any_denied)
+            return;
+        begin = end;
+    }
 }
 
 bool RangerClient::ping()

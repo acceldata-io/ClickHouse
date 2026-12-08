@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 #include <mutex>
 #include <atomic>
 #include <Poco/Net/StreamSocket.h>
@@ -46,6 +47,24 @@ public:
         const String & parameter = {},
         const String & client_ip = {});
 
+    /// Batch variant of checkAccess() for one (user, privileges, database, table) and many columns: one IPC round trip
+    /// instead of one per column. allowed_out gets one entry per input column (1 = allowed, 0 = denied), in order.
+    /// Exactly the same decisions as calling checkAccess() per column; any error, timeout, malformed answer, empty or
+    /// invalid column name yields 0 for the affected columns (fail-closed). Never throws.
+    /// stop_on_deny: the agent stops at the first denied column and reports the rest as 0 without evaluating them
+    ///               (so Ranger does not audit them). Use it only when the caller needs "all columns allowed".
+    /// Falls back to one checkAccess() per column if the agent does not know the batch request (older agent).
+    void checkAccessBatch(
+        const String & user,
+        const String & privileges,
+        const String & database,
+        const String & table,
+        const std::vector<String> & columns,
+        std::vector<UInt8> & allowed_out,
+        bool stop_on_deny = false,
+        const String & parameter = {},
+        const String & client_ip = {});
+
     /// Ping the agent. Returns true if agent responds with PONG, false otherwise.
     bool ping();
 
@@ -66,6 +85,8 @@ private:
     mutable std::mutex mutex;
     std::unique_ptr<Poco::Net::StreamSocket> socket;
     std::atomic<bool> ready{false};
+    /// Cleared once if the agent answers "unknown command" to a batch request; then batches are sent as single checks.
+    std::atomic<bool> batch_supported{true};
 
     /// Connect to the agent. Must be called with mutex held.
     /// Returns true on success, false on failure.
