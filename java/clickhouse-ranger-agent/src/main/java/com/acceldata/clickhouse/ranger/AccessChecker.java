@@ -17,6 +17,15 @@ public interface AccessChecker {
      */
     boolean isAllowed(String user, Set<String> groups, String accessType, Map<String, String> resource, String clientIp);
 
+    /**
+     * Opaque version of everything a decision depends on (policies, tags, roles, user store), as
+     * dot-separated decimal numbers that only grow, e.g. "12.-1.3.0". null = unknown: the client then
+     * must not cache decisions. Used by the ClickHouse client to invalidate its decision cache.
+     */
+    default String getPolicyVersion() {
+        return null;
+    }
+
     /** Force a policy download now. */
     void refreshPolicies();
 }

@@ -23,6 +23,7 @@ namespace ErrorCodes
 
 RangerClient::RangerClient(const Config & config_)
     : config(config_)
+    , decision_cache(RangerDecisionCache::Config{config_.decision_cache_enabled, config_.decision_cache_ttl_ms, config_.decision_cache_max_entries})
 {
 }
 
@@ -263,6 +264,20 @@ bool RangerClient::checkAccess(
     String request = "CHECK\t" + user + "\t" + privileges + "\t" + database + "\t" + table + "\t" + column + "\t\t" + parameter
         + "\t" + client_ip;
 
+    // Decision cache (off by default). A hit is answered without asking the agent (and without a Ranger audit event).
+    String cache_key;
+    if (decision_cache.enabled())
+    {
+        cache_key = RangerDecisionCache::makeKey(user, privileges, database, table, column, parameter);
+        if (auto cached = decision_cache.get(cache_key))
+        {
+            if (!*cached && reason_out)
+                *reason_out = "denied by Ranger (cached)";
+            return *cached;
+        }
+        request += "\tV";   // ask the agent for the policy version the decision is made under
+    }
+
     String response;
     if (!sendRequestImpl(request, response))
     {
@@ -270,6 +285,18 @@ bool RangerClient::checkAccess(
             *reason_out = "Ranger agent unavailable";
         logRequest(request, "(no response)", false);
         return false;
+    }
+
+    // The agent appends "\tv=<policy version>" when asked and when the version is known and stable (reasons never contain a tab).
+    String policy_version;
+    if (decision_cache.enabled())
+    {
+        size_t version_pos = response.rfind("\tv=");
+        if (version_pos != String::npos)
+        {
+            policy_version = response.substr(version_pos + 3);
+            response.resize(version_pos);
+        }
     }
 
     // Parse response: "ALLOW" or "DENY\treason"
@@ -304,6 +331,14 @@ bool RangerClient::checkAccess(
 
     if (reason_out)
         *reason_out = reason;
+
+    // Cache only an explicit answer that carries its policy version. Never errors, timeouts or malformed answers.
+    if (decision_cache.enabled() && !policy_version.empty())
+    {
+        decision_cache.observeVersion(policy_version);
+        if (response == "ALLOW" || response.starts_with("DENY"))
+            decision_cache.put(cache_key, allowed, policy_version);
+    }
 
     logRequest(request, response, allowed);
     return allowed;
@@ -347,6 +382,29 @@ void RangerClient::checkAccessBatch(
         const auto & column = columns[i];
         if (!column.empty() && column.find('\t') == String::npos && column.find('\n') == String::npos)
             to_send.push_back(i);
+    }
+
+    /// Decision cache: answer what is cached, ask the agent only about the rest.
+    const bool use_cache = decision_cache.enabled();
+    auto cache_key = [&](size_t i) { return RangerDecisionCache::makeKey(user, privileges, database, table, columns[i], parameter); };
+    if (use_cache)
+    {
+        std::vector<size_t> misses;
+        misses.reserve(to_send.size());
+        for (size_t i : to_send)
+        {
+            if (auto cached = decision_cache.get(cache_key(i)))
+            {
+                allowed_out[i] = *cached ? 1 : 0;
+                if (stop_on_deny && !*cached)
+                    return;   // the caller needs "all allowed": a cached deny settles it
+            }
+            else
+                misses.push_back(i);
+        }
+        to_send.swap(misses);
+        if (to_send.empty())
+            return;
     }
 
     auto check_one_by_one = [&](size_t from)
@@ -401,21 +459,41 @@ void RangerClient::checkAccessBatch(
             return;
         }
 
+        // "BATCH\t<one A/D per column>[\t<policy version>]"
         constexpr std::string_view result_prefix = "BATCH\t";
-        if (!response.starts_with(result_prefix) || response.size() != result_prefix.size() + count)
+        String policy_version;
+        String flags;
+        if (response.starts_with(result_prefix))
+        {
+            size_t flags_end = response.find('\t', result_prefix.size());
+            flags = response.substr(result_prefix.size(), flags_end == String::npos ? String::npos : flags_end - result_prefix.size());
+            if (flags_end != String::npos)
+                policy_version = response.substr(flags_end + 1);
+        }
+        if (!response.starts_with(result_prefix) || flags.size() != count)
         {
             LOG_WARNING(getLogger("RangerClient"), "Malformed batch response from Ranger agent: {}", response);
             return;   // remaining columns stay denied
         }
 
+        const bool cache_it = use_cache && !policy_version.empty();
+        if (cache_it)
+            decision_cache.observeVersion(policy_version);
+
         bool any_denied = false;
         for (size_t k = 0; k < count; ++k)
         {
-            const char r = response[result_prefix.size() + k];
+            const char r = flags[k];
             if (r == 'A')
                 allowed_out[to_send[begin + k]] = 1;   // only an explicit 'A' allows
             else
                 any_denied = true;
+
+            // With stop_on_deny the agent reports every column after the first denied one as D without evaluating it:
+            // such a D is not a decision and must not be cached. Only explicit A/D answers are cached.
+            const bool evaluated = !stop_on_deny || !any_denied || (r == 'D' && flags.find('D') == k);
+            if (cache_it && evaluated && (r == 'A' || r == 'D'))
+                decision_cache.put(cache_key(to_send[begin + k]), r == 'A', policy_version);
         }
         LOG_DEBUG(getLogger("RangerClient"), "Ranger batch: user={} privilege=[{}] {}.{} columns={} response=[{}]",
             user, privileges, database, table, count, response);

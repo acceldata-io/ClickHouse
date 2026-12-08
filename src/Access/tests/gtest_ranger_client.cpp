@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <Access/RangerClient.h>
+#include <Access/RangerDecisionCache.h>
 #include <Poco/Exception.h>
 #include <Poco/Net/ServerSocket.h>
 #include <Poco/Net/SocketAddress.h>
@@ -445,4 +446,321 @@ TEST(RangerClient, BatchIsSplitIntoBoundedRequests)
         EXPECT_EQ(allowed[i], i % 3 == 0 ? 0 : 1) << i;
     EXPECT_GT(agent.requests, 1u);
     EXPECT_LT(max_line, 64u * 1024u);   // the agent drops lines of 64 KiB and more
+}
+
+/// ---- decision cache ----
+
+namespace
+{
+using TimePoint = std::chrono::steady_clock::time_point;
+
+struct ManualClock
+{
+    std::shared_ptr<TimePoint> now = std::make_shared<TimePoint>(std::chrono::steady_clock::now());
+    RangerDecisionCache::Clock clock() const { auto n = now; return [n] { return *n; }; }
+    void advance(std::chrono::milliseconds d) { *now += d; }
+};
+}
+
+TEST(RangerDecisionCache, DisabledNeverStores)
+{
+    RangerDecisionCache cache({});
+    EXPECT_FALSE(cache.put("k", true, "1.0.0.0"));
+    EXPECT_FALSE(cache.get("k").has_value());
+}
+
+TEST(RangerDecisionCache, HitMissAndExpiry)
+{
+    ManualClock clock;
+    RangerDecisionCache cache({true, 1000, 10}, clock.clock());
+    EXPECT_FALSE(cache.get("k").has_value());
+    EXPECT_TRUE(cache.put("k", true, "1.0.0.0"));
+    EXPECT_TRUE(cache.put("d", false, "1.0.0.0"));
+    ASSERT_TRUE(cache.get("k").has_value());
+    EXPECT_TRUE(*cache.get("k"));
+    EXPECT_FALSE(*cache.get("d"));
+    clock.advance(std::chrono::milliseconds(999));
+    EXPECT_TRUE(cache.get("k").has_value());
+    clock.advance(std::chrono::milliseconds(2));
+    EXPECT_FALSE(cache.get("k").has_value());   // expired
+}
+
+TEST(RangerDecisionCache, TtlIsClampedToThePolicyPollingInterval)
+{
+    ManualClock clock;
+    RangerDecisionCache cache({true, 10 * 60 * 1000, 10}, clock.clock());
+    cache.put("k", true, "1.0.0.0");
+    clock.advance(std::chrono::milliseconds(RangerDecisionCache::max_ttl_ms + 1));
+    EXPECT_FALSE(cache.get("k").has_value());
+}
+
+TEST(RangerDecisionCache, NewerVersionClearsEverything)
+{
+    ManualClock clock;
+    RangerDecisionCache cache({true, 5000, 10}, clock.clock());
+    cache.put("a", true, "5.0.2.1");
+    cache.put("b", true, "5.0.2.1");
+    cache.observeVersion("5.0.2.1");
+    EXPECT_EQ(cache.size(), 2u);
+    cache.observeVersion("6.0.2.1");   // a policy refresh
+    EXPECT_EQ(cache.size(), 0u);
+    EXPECT_FALSE(cache.get("a").has_value());
+    cache.put("a", false, "6.0.2.1");
+    cache.observeVersion("6.0.3.1");   // a role change
+    EXPECT_FALSE(cache.get("a").has_value());
+}
+
+TEST(RangerDecisionCache, OlderOrUnusableVersionIsNeverCached)
+{
+    ManualClock clock;
+    RangerDecisionCache cache({true, 5000, 10}, clock.clock());
+    EXPECT_TRUE(cache.put("new", true, "7.0.0.0"));
+    EXPECT_FALSE(cache.put("old", true, "6.9.9.9"));    // out-of-order response from before the refresh
+    cache.observeVersion("6.9.9.9");                    // and it must not rewind the cache
+    EXPECT_TRUE(cache.get("new").has_value());
+    EXPECT_FALSE(cache.get("old").has_value());
+    for (const char * bad : {"", "x", "1..2", "1.2.x", "1.2", "1.2.3.4.5", "-"})
+        EXPECT_FALSE(cache.put("bad", true, bad)) << bad;
+}
+
+TEST(RangerDecisionCache, ResetForgetsTheVersion)
+{
+    ManualClock clock;
+    RangerDecisionCache cache({true, 5000, 10}, clock.clock());
+    cache.put("a", true, "9.0.0.0");
+    cache.reset();
+    EXPECT_EQ(cache.size(), 0u);
+    EXPECT_TRUE(cache.put("a", true, "1.0.0.0"));   // an agent restarted with a lower version is accepted again
+}
+
+TEST(RangerDecisionCache, LruEviction)
+{
+    ManualClock clock;
+    RangerDecisionCache cache({true, 5000, 3}, clock.clock());
+    cache.put("a", true, "1.0.0.0");
+    cache.put("b", true, "1.0.0.0");
+    cache.put("c", true, "1.0.0.0");
+    cache.get("a");                       // a is now the most recently used
+    cache.put("d", true, "1.0.0.0");      // evicts b, the least recently used
+    EXPECT_EQ(cache.size(), 3u);
+    EXPECT_TRUE(cache.get("a").has_value());
+    EXPECT_FALSE(cache.get("b").has_value());
+    EXPECT_TRUE(cache.get("c").has_value());
+    EXPECT_TRUE(cache.get("d").has_value());
+}
+
+TEST(RangerDecisionCache, ConcurrentUse)
+{
+    RangerDecisionCache cache({true, 5000, 64});
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 8; ++t)
+        pool.emplace_back(
+            [&, t]
+            {
+                for (int i = 0; i < 2000; ++i)
+                {
+                    String key = "k" + std::to_string((t * 31 + i) % 200);
+                    cache.put(key, i % 2 == 0, "1." + std::to_string(i / 500) + ".0.0");
+                    cache.get(key);
+                }
+            });
+    for (auto & t : pool)
+        t.join();
+    EXPECT_LE(cache.size(), 64u);
+}
+
+namespace
+{
+/// Agent that versions its answers: "ALLOW\tv=<ver>" / "DENY\tno\tv=<ver>" for CHECK ... V, "BATCH\t<flags>\t<ver>" for CHECKB.
+struct VersionedPolicy
+{
+    std::atomic<int> version{1};
+    std::atomic<bool> send_version{true};
+    std::atomic<bool> allow_all{true};
+
+    String operator()(const String & request)
+    {
+        String suffix = send_version ? "\tv=" + std::to_string(version) + ".0.0.0" : "";
+        if (request.starts_with("CHECKB\t"))
+        {
+            size_t columns = 0;
+            size_t pos = 0;
+            for (int field = 0; field < 9; ++field)
+                pos = request.find('\t', pos) + 1;
+            for (size_t i = pos; i <= request.size(); ++i)
+                if (i == request.size() || request[i] == '\t')
+                    ++columns;
+            return "BATCH\t" + String(columns, allow_all ? 'A' : 'D') + (send_version ? "\t" + std::to_string(version) + ".0.0.0" : "");
+        }
+        return (allow_all ? String("ALLOW") : String("DENY\tno")) + suffix;
+    }
+};
+
+RangerClient::Config cachedConfig(const FakeAgent & agent, UInt32 ttl_ms = 5000)
+{
+    auto config = makeConfig(agent);
+    config.decision_cache_enabled = true;
+    config.decision_cache_ttl_ms = ttl_ms;
+    return config;
+}
+}
+
+TEST(RangerClient, CacheIsOffByDefault)
+{
+    VersionedPolicy policy;
+    FakeAgent agent(std::ref(policy));
+    RangerClient client(makeConfig(agent));
+    client.setReady(agent.port());
+    EXPECT_TRUE(check(client));
+    EXPECT_TRUE(check(client));
+    EXPECT_EQ(agent.requests, 2u);
+}
+
+TEST(RangerClient, CacheServesRepeatedChecks)
+{
+    VersionedPolicy policy;
+    FakeAgent agent(std::ref(policy));
+    RangerClient client(cachedConfig(agent));
+    client.setReady(agent.port());
+    for (int i = 0; i < 10; ++i)
+        EXPECT_TRUE(check(client));
+    EXPECT_EQ(agent.requests, 1u);
+    EXPECT_TRUE(check(client, "other"));   // another resource is a miss
+    EXPECT_EQ(agent.requests, 2u);
+    EXPECT_TRUE(client.checkAccess("other_user", "SELECT", "db", "t", "c"));   // key includes the user => miss
+    EXPECT_EQ(agent.requests, 3u);
+}
+
+TEST(RangerClient, CacheHonoursDeniesToo)
+{
+    VersionedPolicy policy;
+    policy.allow_all = false;
+    FakeAgent agent(std::ref(policy));
+    RangerClient client(cachedConfig(agent));
+    client.setReady(agent.port());
+    String reason;
+    EXPECT_FALSE(client.checkAccess("u", "SELECT", "db", "t", "c", &reason));
+    EXPECT_FALSE(client.checkAccess("u", "SELECT", "db", "t", "c", &reason));
+    EXPECT_EQ(reason, "denied by Ranger (cached)");
+    EXPECT_EQ(agent.requests, 1u);
+}
+
+TEST(RangerClient, CacheIsInvalidatedByANewPolicyVersion)
+{
+    VersionedPolicy policy;
+    FakeAgent agent(std::ref(policy));
+    RangerClient client(cachedConfig(agent));
+    client.setReady(agent.port());
+    EXPECT_TRUE(check(client, "a"));
+    EXPECT_TRUE(check(client, "b"));
+    EXPECT_EQ(agent.requests, 2u);
+
+    policy.version = 2;
+    policy.allow_all = false;                  // the policy now denies everything
+    EXPECT_TRUE(check(client, "a"));           // still cached: bounded by the TTL...
+    EXPECT_FALSE(check(client, "new"));        // ...until any response reports version 2, which drops everything
+    EXPECT_FALSE(check(client, "a"));          // "a" is re-asked and now denied
+    EXPECT_FALSE(check(client, "b"));
+}
+
+TEST(RangerClient, CacheEntriesExpire)
+{
+    VersionedPolicy policy;
+    FakeAgent agent(std::ref(policy));
+    RangerClient client(cachedConfig(agent, /* ttl_ms = */ 100));
+    client.setReady(agent.port());
+    EXPECT_TRUE(check(client));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_TRUE(check(client));
+    EXPECT_EQ(agent.requests, 2u);
+}
+
+TEST(RangerClient, ResponsesWithoutAVersionAreNeverCached)
+{
+    VersionedPolicy policy;
+    policy.send_version = false;   // e.g. an older agent
+    FakeAgent agent(std::ref(policy));
+    RangerClient client(cachedConfig(agent));
+    client.setReady(agent.port());
+    EXPECT_TRUE(check(client));
+    EXPECT_TRUE(check(client));
+    EXPECT_EQ(agent.requests, 2u);
+}
+
+TEST(RangerClient, ErrorsAndTimeoutsAreNeverCached)
+{
+    std::atomic<bool> fail{true};
+    FakeAgent agent(
+        [&](const String &)
+        {
+            if (fail)
+                return String("DENY\tinternal error");   // no version: a transient error
+            return String("ALLOW\tv=1.0.0.0");
+        });
+    RangerClient client(cachedConfig(agent));
+    client.setReady(agent.port());
+    EXPECT_FALSE(check(client));
+    fail = false;
+    EXPECT_TRUE(check(client));   // the error was not cached
+    EXPECT_TRUE(check(client));
+    EXPECT_EQ(agent.requests, 3u);
+
+    // an agent that is gone: denied, nothing cached
+    RangerClient::Config config;
+    config.port = 1;
+    config.connect_timeout_ms = 100;
+    config.decision_cache_enabled = true;
+    RangerClient down(config);
+    down.setReady(1);
+    EXPECT_FALSE(check(down));
+}
+
+TEST(RangerClient, BatchUsesAndFillsTheCache)
+{
+    VersionedPolicy policy;
+    FakeAgent agent(std::ref(policy));
+    RangerClient client(cachedConfig(agent));
+    client.setReady(agent.port());
+
+    std::vector<UInt8> allowed;
+    client.checkAccessBatch("u", "SELECT", "db", "t", {"a", "b", "c"}, allowed);
+    EXPECT_EQ(allowed, (std::vector<UInt8>{1, 1, 1}));
+    EXPECT_EQ(agent.requests, 1u);
+
+    client.checkAccessBatch("u", "SELECT", "db", "t", {"a", "b", "c"}, allowed);   // fully cached
+    EXPECT_EQ(allowed, (std::vector<UInt8>{1, 1, 1}));
+    EXPECT_EQ(agent.requests, 1u);
+
+    EXPECT_TRUE(check(client, "b"));   // and shared with single checks
+    EXPECT_EQ(agent.requests, 1u);
+
+    client.checkAccessBatch("u", "SELECT", "db", "t", {"a", "z"}, allowed);        // only "z" is asked
+    EXPECT_EQ(allowed, (std::vector<UInt8>{1, 1}));
+    EXPECT_EQ(agent.requests, 2u);
+}
+
+TEST(RangerClient, BatchStopOnDenyDoesNotCacheUnevaluatedColumns)
+{
+    /// "bad" is denied; the agent reports everything after it as D without evaluating it (stop_on_deny).
+    FakeAgent agent(
+        [](const String & request)
+        {
+            if (!request.starts_with("CHECKB\t1\t"))
+                return String("ALLOW\tv=1.0.0.0");
+            return String("BATCH\tADD\t1.0.0.0");
+        });
+    RangerClient client(cachedConfig(agent));
+    client.setReady(agent.port());
+
+    std::vector<UInt8> allowed;
+    client.checkAccessBatch("u", "SELECT", "db", "t", {"a", "bad", "after"}, allowed, /* stop_on_deny = */ true);
+    EXPECT_EQ(allowed, (std::vector<UInt8>{1, 0, 0}));
+
+    // "after" was never evaluated, so asking for it again must reach the agent (which allows it) and not be a cached deny
+    EXPECT_TRUE(check(client, "after"));
+    // "bad" was really denied: a later all-allowed batch is settled by the cached deny without a request
+    size_t before = agent.requests;
+    client.checkAccessBatch("u", "SELECT", "db", "t", {"a", "bad"}, allowed, /* stop_on_deny = */ true);
+    EXPECT_EQ(agent.requests, before);
+    EXPECT_EQ(allowed[1], 0);
 }

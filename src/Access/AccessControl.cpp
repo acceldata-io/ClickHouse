@@ -330,6 +330,10 @@ void AccessControl::setupFromMainConfig(const Poco::Util::AbstractConfiguration 
         client_config.send_timeout_ms = config_.getUInt("ranger.send_timeout_ms", 2000);
         client_config.receive_timeout_ms = config_.getUInt("ranger.receive_timeout_ms", 2000);
         client_config.max_connections = std::max<UInt32>(1, config_.getUInt("ranger.max_connections", 32));
+        // Decision cache: off by default, see RangerDecisionCache.h for the staleness/audit trade-off.
+        client_config.decision_cache_enabled = config_.getBool("ranger.decision_cache.enabled", false);
+        client_config.decision_cache_ttl_ms = config_.getUInt("ranger.decision_cache.ttl_ms", 5000);
+        client_config.decision_cache_max_entries = config_.getUInt64("ranger.decision_cache.max_entries", 10000);
 
         // Create RangerClient
         ranger_client = std::make_unique<RangerClient>(client_config);

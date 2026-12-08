@@ -5,6 +5,7 @@
 #include <mutex>
 #include <atomic>
 #include <condition_variable>
+#include <Access/RangerDecisionCache.h>
 #include <Poco/Net/StreamSocket.h>
 #include <Poco/Net/SocketAddress.h>
 #include <base/types.h>
@@ -27,6 +28,11 @@ public:
         UInt32 send_timeout_ms = 2000;
         UInt32 receive_timeout_ms = 2000;
         UInt32 max_connections = 32;
+
+        /// Decision cache, see RangerDecisionCache for the staleness trade-off. Off by default.
+        bool decision_cache_enabled = false;
+        UInt32 decision_cache_ttl_ms = 5000;   /// clamped to 30000
+        size_t decision_cache_max_entries = 10000;
     };
 
     explicit RangerClient(const Config & config_);
@@ -81,11 +87,13 @@ public:
         std::lock_guard lock(mutex);
         config.port = port_;
         dropIdleConnectionsLocked();   // they belong to a previous agent instance, if any
+        decision_cache.reset();        // ...and so do its policy version and cached decisions
         ready.store(true, std::memory_order_release);
     }
 
 private:
     Config config;
+    RangerDecisionCache decision_cache;
 
     /// Protects only `config`, `idle_connections` and `open_connections`. Never held during network I/O.
     mutable std::mutex mutex;

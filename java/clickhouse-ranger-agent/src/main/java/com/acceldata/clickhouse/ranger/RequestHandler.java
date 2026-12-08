@@ -12,7 +12,7 @@ import java.util.logging.Logger;
  * Wire protocol logic, independent of sockets (so it can be tested without a network).
  *
  * One request per line, fields separated by TAB:
- *   CHECK \t user \t privileges \t database \t table \t column [\t groups [\t parameter [\t clientIp]]]
+ *   CHECK \t user \t privileges \t database \t table \t column [\t groups [\t parameter [\t clientIp [\t V]]]]
  *   CHECKB \t stopOnDeny \t user \t privileges \t database \t table \t groups \t parameter \t clientIp \t col1 [\t col2 ...]
  *   PING
  *   REFRESH
@@ -21,7 +21,7 @@ import java.util.logging.Logger;
  *   fixed-position (empty = missing); every following field is one column name (at least one, none may be empty).
  *   stopOnDeny : "1" = stop evaluating at the first denied column (later columns are reported D without being
  *                evaluated, so Ranger does not audit them); "0" = evaluate every column.
- *   The response is "BATCH \t <one char per column, in request order>", A = allowed, D = denied.
+ *   The response is "BATCH \t <one char per column, in request order> [\t <version>]", A = allowed, D = denied.
  *   A malformed batch is answered with a plain "DENY \t reason" line (= everything denied).
  *   An agent that does not know CHECKB answers "DENY \t unknown command"; the client then falls back to CHECK.
  *
@@ -31,11 +31,17 @@ import java.util.logging.Logger;
  *   parameter  : optional object name for parameterized privileges (table engine, named collection)
  *   clientIp   : optional IP of the original client, no port/brackets (audit only); empty/missing = unknown.
  *                Trailing fields keep a fixed position, so an unknown value is sent empty, never dropped.
+ *   V          : optional literal "V" = the client wants the policy version in the response (it caches decisions).
+ *                An agent that does not know the field ignores it and answers without a version.
  *
  * One response line:
- *   ALLOW
- *   DENY \t reason
+ *   ALLOW [\t v=<version>]
+ *   DENY \t reason [\t v=<version>]
  *   PONG | OK
+ *
+ *   <version> (see AccessChecker.getPolicyVersion) is the version the decision was made under. It is only appended when
+ *   requested (CHECK ... V; CHECKB always) and only if the version did not change while the decision was computed
+ *   and is known; otherwise it is left out and the client must not cache that decision.
  *
  * Fail-closed: any malformed request, unmapped privilege or internal error is a DENY.
  * With several privileges, ALL of them must be allowed.
@@ -85,10 +91,20 @@ public final class RequestHandler {
         String parameter = f.length > 7 ? emptyToNull(f[7]) : null;
         String clientIp = f.length > 8 ? emptyToNull(f[8].trim()) : null;
 
+        boolean wantVersion = f.length > 9 && f[9].equals("V");
+
         if (user.isEmpty()) return deny("user required");
         if (table == null && column != null) return deny("column given without table");
 
-        return evaluate(user, privileges, database, table, column, groups, parameter, clientIp);
+        String before = wantVersion ? checker.getPolicyVersion() : null;
+        String result = evaluate(user, privileges, database, table, column, groups, parameter, clientIp);
+        return withVersion(result, before);
+    }
+
+    /** Appends "\tv=<version>" if the version is known and did not change during the decision. */
+    private String withVersion(String result, String versionBefore) {
+        if (versionBefore == null || !versionBefore.equals(checker.getPolicyVersion())) return result;
+        return result + "\tv=" + versionBefore;
     }
 
     /** CHECKB: one decision per column. Deny always wins: anything but an explicit allow is D. */
@@ -107,20 +123,25 @@ public final class RequestHandler {
         if (user.isEmpty()) return deny("user required");
         if (table == null) return deny("table required for a column batch");
 
+        String versionBefore = checker.getPolicyVersion();   // read BEFORE deciding: a refresh in between voids the version
         StringBuilder out = new StringBuilder("BATCH\t");
         boolean denied = false;
+        boolean failed = false;
         for (int i = 9; i < f.length; i++) {
             char r = 'D';
             if (!(stopOnDeny && denied) && !f[i].isEmpty()) {
                 try {
                     if ("ALLOW".equals(evaluate(user, privileges, database, table, f[i], groups, parameter, clientIp))) r = 'A';
                 } catch (Throwable t) {   // a failing column is a denied column, never an allow
+                    failed = true;        // ...and a transient error: no version, so the client does not cache it
                     LOG.log(Level.WARNING, "batch column failed, denying", t);
                 }
             }
             if (r == 'D') denied = true;
             out.append(r);
         }
+        if (!failed && versionBefore != null && versionBefore.equals(checker.getPolicyVersion()))
+            out.append('\t').append(versionBefore);
         return out.toString();
     }
 

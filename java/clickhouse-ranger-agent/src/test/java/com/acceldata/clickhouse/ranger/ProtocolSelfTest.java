@@ -191,6 +191,35 @@ public class ProtocolSelfTest {
             eq("old CHECK still works next to batch", "ALLOW", bh.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\ta"));
         }
 
+        // policy version in responses (for the client's decision cache)
+        {
+            final String[] version = {"7.-1.2.0"};
+            final Runnable[] onDecide = {null};
+            Fake vf = new Fake() {
+                @Override public boolean isAllowed(String user, Set<String> groups, String a, Map<String, String> res, String clientIp) {
+                    if (onDecide[0] != null) onDecide[0].run();
+                    return super.isAllowed(user, groups, a, res, clientIp);
+                }
+                @Override public String getPolicyVersion() { return version[0]; }
+            };
+            RequestHandler vh = new RequestHandler(vf);
+            eq("CHECK without V: unchanged", "ALLOW", vh.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\tc\t\t\t10.0.0.1"));
+            eq("CHECK V: allow + version", "ALLOW\tv=7.-1.2.0", vh.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\tc\t\t\t10.0.0.1\tV"));
+            eq("CHECK V: deny + version", "DENY\tdenied by Ranger: select\tv=7.-1.2.0", vh.handle("CHECK\tnobody\tSELECT\tdb1\tt1\tc\t\t\t\tV"));
+            eq("CHECK V: exception => plain deny, no version", "DENY\tinternal error", vh.handle("CHECK\tboom\tSELECT\tdb1\tt1\tc\t\t\t\tV"));
+            eq("CHECKB: version appended", "BATCH\tAA\t7.-1.2.0", vh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t\ta\tb"));
+            eq("CHECKB: failing column => no version", "BATCH\tDD", vh.handle("CHECKB\t0\tboom\tSELECT\tdb1\tt1\t\t\t\ta\tb"));
+            onDecide[0] = () -> version[0] = "8.-1.2.0";   // a policy refresh lands while the decision is computed
+            eq("CHECK V: version changed mid-decision => no version", "ALLOW", vh.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\tc\t\t\t\tV"));
+            version[0] = "8.-1.2.0";
+            onDecide[0] = () -> version[0] = "9.-1.2.0";
+            eq("CHECKB: version changed mid-decision => no version", "BATCH\tA", vh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t\ta"));
+            onDecide[0] = null;
+            version[0] = null;
+            eq("unknown version => no version", "ALLOW", vh.handle("CHECK\tclickhouse\tSELECT\tdb1\tt1\tc\t\t\t\tV"));
+            eq("unknown version => CHECKB plain", "BATCH\tA", vh.handle("CHECKB\t0\tclickhouse\tSELECT\tdb1\tt1\t\t\t\ta"));
+        }
+
         // server over a real socket
         try (IpcServer srv = new IpcServer(h, "127.0.0.1", 0, 4, 2000)) {
             srv.start();

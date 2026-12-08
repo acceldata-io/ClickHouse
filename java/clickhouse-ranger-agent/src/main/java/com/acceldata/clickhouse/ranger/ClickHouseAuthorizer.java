@@ -37,6 +37,12 @@ public class ClickHouseAuthorizer implements AccessChecker {
         plugin.refreshPoliciesAndTags();
     }
 
+    @Override
+    public String getPolicyVersion() {
+        return plugin.getPoliciesVersion() + "." + plugin.getTagsVersion() + "."
+            + plugin.getRolesVersion() + "." + plugin.getUserStoreVersion();
+    }
+
     public void cleanup() {
         plugin.cleanup();
     }
