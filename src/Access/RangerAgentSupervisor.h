@@ -45,6 +45,9 @@ public:
     /// Sets shutting_down flag so watcher doesn't _exit(100).
     void stop();
 
+    /// Tell the watcher that ClickHouse is shutting down, so an agent exit from now on is not a fail-stop.
+    void prepareShutdown() { shutting_down.store(true, std::memory_order_release); }
+
     /// Get the agent's port (from "READY ipc=127.0.0.1:<port>").
     UInt16 getPort() const { return port.load(std::memory_order_acquire); }
 

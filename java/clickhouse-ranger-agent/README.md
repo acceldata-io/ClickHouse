@@ -31,7 +31,7 @@ is controlled by `config.xml` (`ranger.enabled=true/false`), not at build time.
 
 ## Run
     java -cp conf:target/clickhouse-ranger-agent-0.1.0-SNAPSHOT.jar com.acceldata.clickhouse.ranger.AgentMain [--daemon]
-Options (-D): agent.host=127.0.0.1, agent.port=9099, agent.principal + agent.keytab (Kerberos keytab login;
+Options (-D): agent.host=127.0.0.1, agent.port=9092, agent.principal + agent.keytab (Kerberos keytab login;
 without them the kinit ticket cache is used), agent.log.decisions (default false: one INFO line per decision).
 If Kerberos is enabled (core-site.xml) and login fails, the agent exits instead of silently using SIMPLE auth.
 
@@ -48,10 +48,10 @@ Check which slf4j binding is active in a deployed jar: the agent prints "Actual 
 start when several are on the classpath (`mvn dependency:tree | grep -E 'logback|slf4j|log4j'` shows them at build time).
 
 ## Test the IPC by hand (needs a running agent)
-    printf 'PING\n' | nc 127.0.0.1 9099
-    printf 'CHECK\tclickhouse\tSELECT\tdb1\tt1\t\n' | nc 127.0.0.1 9099           # -> ALLOW / DENY<TAB>reason
-    printf 'CHECK\tclickhouse\tDROP TABLE\tdb1\tsecret\t\n' | nc 127.0.0.1 9099
-    printf 'CHECK\tbob\tTRUNCATE\tdb1\tt1\t\n' | nc 127.0.0.1 9099               # unmapped -> DENY
+    printf 'PING\n' | nc 127.0.0.1 9092
+    printf 'CHECK\tclickhouse\tSELECT\tdb1\tt1\t\n' | nc 127.0.0.1 9092           # -> ALLOW / DENY<TAB>reason
+    printf 'CHECK\tclickhouse\tDROP TABLE\tdb1\tsecret\t\n' | nc 127.0.0.1 9092
+    printf 'CHECK\tbob\tTRUNCATE\tdb1\tt1\t\n' | nc 127.0.0.1 9092               # unmapped -> DENY
 
 ## Protocol (one line in, one line out, TAB-separated)
     CHECK  user  privileges  database  table  column  [groups [parameter [clientIp]]]  -> ALLOW | DENY<TAB>reason

@@ -1220,6 +1220,8 @@ try
     /// NOTE: global context should be destroyed *before* GlobalThreadPool::shutdown()
     /// Otherwise GlobalThreadPool::shutdown() will hang, since Context holds some threads.
     SCOPE_EXIT({
+        global_context->getAccessControl().prepareRangerShutdown();
+
         async_metrics.stop();
 
         /** Ask to cancel background jobs all table engines,

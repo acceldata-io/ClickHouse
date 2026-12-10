@@ -262,6 +262,7 @@ public:
     /// Ranger integration
     bool isRangerEnabled() const;
     void startRangerAgent();  /// Start agent process, blocks until READY
+    void prepareRangerShutdown();  /// Server is shutting down: an agent exit is no longer fail-stop
     RangerClient * getRangerClient() const;
 
 private:

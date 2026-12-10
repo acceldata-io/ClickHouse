@@ -340,9 +340,20 @@ void AccessControl::setupFromMainConfig(const Poco::Util::AbstractConfiguration 
 
         // Read agent configuration
         RangerAgentSupervisor::Config supervisor_config;
-        supervisor_config.java_path = config_.getString("ranger.agent.java"); // Required
-        supervisor_config.jar_path = config_.getString("ranger.agent.jar");   // Required
-        supervisor_config.conf_dir = config_.getString("ranger.agent.conf_dir"); // Required
+        /// Required keys: fail at startup with a message that names the key.
+        auto get_required_agent_setting = [&](const char * key)
+        {
+            String value = config_.getString(key, "");
+            if (value.empty())
+                throw Exception(
+                    ErrorCodes::BAD_ARGUMENTS,
+                    "Ranger is enabled (ranger.enabled=true) but the required setting '{}' is missing or empty in the server config",
+                    key);
+            return value;
+        };
+        supervisor_config.java_path = get_required_agent_setting("ranger.agent.java");
+        supervisor_config.jar_path = get_required_agent_setting("ranger.agent.jar");
+        supervisor_config.conf_dir = get_required_agent_setting("ranger.agent.conf_dir");
         supervisor_config.jvm_opts = config_.getString("ranger.agent.jvm_opts", "");
         supervisor_config.main_class = config_.getString("ranger.agent.main_class", "com.acceldata.clickhouse.ranger.AgentMain");
         supervisor_config.host = client_config.host;  // Same as client (single source of truth)
@@ -985,6 +996,12 @@ void AccessControl::startRangerAgent()
 
     // Start agent and wait for READY (blocks until READY or timeout)
     ranger_supervisor->start();
+}
+
+void AccessControl::prepareRangerShutdown()
+{
+    if (ranger_supervisor)
+        ranger_supervisor->prepareShutdown();
 }
 
 RangerClient * AccessControl::getRangerClient() const

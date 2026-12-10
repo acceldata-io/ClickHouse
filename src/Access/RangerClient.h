@@ -23,7 +23,7 @@ public:
     struct Config
     {
         String host = "127.0.0.1";
-        UInt16 port = 9099;
+        UInt16 port = 9092;
         UInt32 connect_timeout_ms = 2000;
         UInt32 send_timeout_ms = 2000;
         UInt32 receive_timeout_ms = 2000;

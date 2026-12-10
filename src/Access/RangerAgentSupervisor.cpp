@@ -336,10 +336,6 @@ void RangerAgentSupervisor::watchAgent()
                         "ClickHouse cannot continue without authorization. Terminating.",
                         agent_process->getPid(), exit_code);
 
-                    // Flush logs before exit
-                    // Note: getLogger returns pointer, no & needed
-                    (void)0; // Log flush not critical for exit
-
                     _exit(100);
                 }
             }
