@@ -7,6 +7,9 @@
 #include <Poco/String.h>
 #include <poll.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <cerrno>
 #include <chrono>
 #include <fmt/format.h>
 
@@ -256,6 +259,34 @@ void RangerAgentSupervisor::drainStderr()
     }
 }
 
+std::optional<String> RangerAgentSupervisor::pollAgentExit()
+{
+    std::lock_guard lock(exit_mutex);
+    if (exit_description)
+        return exit_description;
+
+    int status = 0;
+    pid_t res;
+    do
+    {
+        res = waitpid(agent_process->getPid(), &status, WNOHANG);
+    } while (res < 0 && errno == EINTR);
+
+    if (res == 0)
+        return std::nullopt;
+
+    if (res < 0)
+        exit_description = fmt::format("waitpid failed: {}", errnoToString());
+    else if (WIFEXITED(status))
+        exit_description = fmt::format("exit code {}", WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+        exit_description = fmt::format("killed by signal {}", WTERMSIG(status));
+    else
+        exit_description = fmt::format("wait status {}", status);
+
+    return exit_description;
+}
+
 UInt16 RangerAgentSupervisor::waitForReady()
 {
     auto start_time = std::chrono::steady_clock::now();
@@ -277,18 +308,10 @@ UInt16 RangerAgentSupervisor::waitForReady()
         }
 
         // Check if agent exited early
-        if (agent_process->waitIfProccesTerminated())
+        if (auto exit_info = pollAgentExit())
         {
-            int exit_code = agent_process->tryWait();
-            child_reaped.store(true, std::memory_order_release);  // Mark as reaped
-
-            // Close pipes so drain threads see EOF and can finish
-            try {
-                agent_process->in.close();
-            } catch (...) {}
-
             throw Exception(ErrorCodes::CANNOT_CREATE_CHILD_PROCESS,
-                "Ranger agent exited before sending READY, exit code: {}", exit_code);
+                "Ranger agent exited before sending READY ({}). See the preceding '[Ranger Agent]' log lines", *exit_info);
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -315,45 +338,38 @@ void RangerAgentSupervisor::watchAgent()
             std::this_thread::sleep_for(std::chrono::seconds(1));
 
             // Check if agent terminated
-            if (agent_process->waitIfProccesTerminated())
+            if (auto exit_info = pollAgentExit())
             {
-                // Agent exited - reap it
-                int exit_code = agent_process->tryWait();
-                child_reaped.store(true, std::memory_order_release);
-
                 if (shutting_down.load(std::memory_order_acquire))
                 {
-                    // Graceful shutdown - this is expected
                     LOG_INFO(getLogger("RangerAgentSupervisor"),
-                        "Ranger agent exited during shutdown with code {}", exit_code);
-                    running.store(false, std::memory_order_release);
-                    return;
+                        "Ranger agent exited during shutdown ({})", *exit_info);
                 }
                 else
                 {
                     // Unexpected exit - fail-stop (returns only if a shutdown was requested within the grace period)
-                    failStop(fmt::format("Ranger agent (PID {}) has exited unexpectedly with code {}",
-                        agent_process->getPid(), exit_code));
-                    running.store(false, std::memory_order_release);
-                    return;
+                    failStop(fmt::format("Ranger agent (PID {}) has exited unexpectedly ({})",
+                        agent_process->getPid(), *exit_info));
                 }
+                running.store(false, std::memory_order_release);
+                return;
             }
         }
     }
-    catch (const Exception & e)
+    catch (const std::exception & e)
     {
-        // Agent monitoring failed (e.g., "terminated by signal")
+        // Agent monitoring failed unexpectedly
         // This is still a fail-stop scenario - cannot continue without working agent
 
         if (shutting_down.load(std::memory_order_acquire))
         {
             // Graceful shutdown in progress, exception is expected
             LOG_INFO(getLogger("RangerAgentSupervisor"),
-                "Agent watcher caught exception during shutdown: {}", e.message());
+                "Agent watcher caught exception during shutdown: {}", e.what());
             return;
         }
 
-        failStop(fmt::format("Ranger agent monitoring failed: {}", e.message()));
+        failStop(fmt::format("Ranger agent monitoring failed: {}", e.what()));
         running.store(false, std::memory_order_release);
     }
 }
@@ -424,7 +440,7 @@ void RangerAgentSupervisor::start()
     // Launch agent process
     ShellCommand::Config shell_config(config.java_path);
     shell_config.arguments = args;
-    // Don't terminate in destructor - we manage lifecycle ourselves
+    // Lifecycle is managed here (see pollAgentExit / stop), the ShellCommand destructor must not wait or kill
     shell_config.terminate_in_destructor_strategy = ShellCommand::DestructorStrategy(false, 0);
 
     try
@@ -437,6 +453,8 @@ void RangerAgentSupervisor::start()
             "Failed to start Ranger agent: {}", e.message());
     }
 
+    agent_process->setDoNotTerminate();
+
     LOG_INFO(getLogger("RangerAgentSupervisor"),
         "Ranger agent process started with PID {}", agent_process->getPid());
 
@@ -444,8 +462,18 @@ void RangerAgentSupervisor::start()
     stdout_drain_thread = std::thread([this]() { drainStdout(); });
     stderr_drain_thread = std::thread([this]() { drainStderr(); });
 
-    // Wait for READY (with timeout)
-    UInt16 agent_port = waitForReady();
+    // Wait for READY (with timeout). On failure stop the agent and join the threads before propagating, as destroying
+    // a joinable std::thread would terminate the process and a timed-out agent would be left running.
+    UInt16 agent_port = 0;
+    try
+    {
+        agent_port = waitForReady();
+    }
+    catch (...)
+    {
+        try { stop(); } catch (...) {}
+        throw;
+    }
 
     // Mark as ready in RangerClient with the actual port
     client.setReady(agent_port);
@@ -502,68 +530,40 @@ void RangerAgentSupervisor::stop()
                     "Error closing agent stdin: {}", e.message());
             }
 
-            // If child already reaped (by waitForReady or watcher), skip wait
-            if (!child_reaped.load(std::memory_order_acquire))
+            // Wait for the agent to exit; escalate if it does not. pollAgentExit() is shared with the watcher.
+            auto wait_for_exit = [this](int attempts) -> bool
             {
-                // Wait for agent to exit (with timeout)
-                bool exited = false;
-                for (int i = 0; i < 50; ++i) // 5 seconds total
+                for (int i = 0; i < attempts; ++i)
                 {
-                    if (agent_process->waitIfProccesTerminated())
-                    {
-                        exited = true;
-                        break;
-                    }
+                    if (pollAgentExit())
+                        return true;
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
+                return pollAgentExit().has_value();
+            };
 
-                if (!exited)
-                {
-                    LOG_WARNING(getLogger("RangerAgentSupervisor"),
-                        "Ranger agent did not exit after stdin close, sending SIGTERM");
-                    kill(agent_process->getPid(), SIGTERM);
+            bool exited = wait_for_exit(50); // 5 seconds
 
-                    // Wait another 2 seconds
-                    for (int i = 0; i < 20; ++i)
-                    {
-                        if (agent_process->waitIfProccesTerminated())
-                        {
-                            exited = true;
-                            break;
-                        }
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    }
-                }
-
-                if (!exited)
-                {
-                    LOG_WARNING(getLogger("RangerAgentSupervisor"),
-                        "Ranger agent did not exit gracefully, sending SIGKILL");
-                    kill(agent_process->getPid(), SIGKILL);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                    agent_process->waitIfProccesTerminated();
-                }
-
-                // Try to get exit code
-                try
-                {
-                    int exit_code = agent_process->tryWait();
-                    child_reaped.store(true, std::memory_order_release);
-                    LOG_INFO(getLogger("RangerAgentSupervisor"),
-                        "Ranger agent exited with code {}", exit_code);
-                }
-                catch (const Exception & e)
-                {
-                    // ECHILD means watcher already reaped - this is fine
-                    LOG_DEBUG(getLogger("RangerAgentSupervisor"),
-                        "Agent exit code unavailable (already reaped): {}", e.message());
-                }
-            }
-            else
+            if (!exited)
             {
-                LOG_DEBUG(getLogger("RangerAgentSupervisor"),
-                    "Agent already reaped, skipping wait");
+                LOG_WARNING(getLogger("RangerAgentSupervisor"),
+                    "Ranger agent did not exit after stdin close, sending SIGTERM");
+                kill(agent_process->getPid(), SIGTERM);
+                exited = wait_for_exit(20); // 2 seconds
             }
+
+            if (!exited)
+            {
+                LOG_WARNING(getLogger("RangerAgentSupervisor"),
+                    "Ranger agent did not exit gracefully, sending SIGKILL");
+                kill(agent_process->getPid(), SIGKILL);
+                wait_for_exit(5);
+            }
+
+            if (auto exit_info = pollAgentExit())
+                LOG_INFO(getLogger("RangerAgentSupervisor"), "Ranger agent exited ({})", *exit_info);
+            else
+                LOG_WARNING(getLogger("RangerAgentSupervisor"), "Ranger agent could not be reaped");
         }
         catch (const std::exception & e)
         {

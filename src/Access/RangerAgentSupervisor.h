@@ -3,6 +3,8 @@
 #include <memory>
 #include <thread>
 #include <atomic>
+#include <mutex>
+#include <optional>
 #include <Common/ShellCommand.h>
 #include <base/types.h>
 
@@ -62,11 +64,15 @@ private:
     std::atomic<UInt16> port{0};
     std::atomic<bool> running{false};
     std::atomic<bool> shutting_down{false};
-    std::atomic<bool> child_reaped{false};  // Track if waitpid already called
+
+    std::mutex exit_mutex;
+    std::optional<String> exit_description; /// set once the child has been reaped, e.g. "exit code 1" or "signal 9"
 
     std::thread watcher_thread;
     std::thread stdout_drain_thread;
     std::thread stderr_drain_thread;
+
+    std::optional<String> pollAgentExit();
 
     /// Build command line arguments for the agent.
     std::vector<String> buildCommandArgs() const;

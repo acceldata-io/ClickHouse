@@ -683,12 +683,15 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
     // grant_option checks NEVER go to Ranger (they manage native grants)
     if (access_control->isRangerEnabled() && !grant_option)
     {
-        LOG_DEBUG(::getLogger("ContextAccess"), "Ranger enabled, checking authorization");
+        /// LOG_* evaluates the logger expression before checking the level, and this runs on every check.
+        static const LoggerPtr ranger_log = ::getLogger("ContextAccess");
+
+        LOG_DEBUG(ranger_log, "Ranger enabled, checking authorization");
 
         auto * ranger_client = access_control->getRangerClient();
         if (ranger_client && ranger_client->isReady())
         {
-            LOG_DEBUG(::getLogger("ContextAccess"), "Ranger client ready, performing check");
+            LOG_DEBUG(ranger_log, "Ranger client ready, performing check");
 
             // Get current user (avoid shadow warning)
             String current_user = getUserName();
@@ -714,7 +717,7 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
 
             if (implicit_table_engine)
             {
-                LOG_DEBUG(::getLogger("ContextAccess"),
+                LOG_DEBUG(ranger_log,
                     "Ranger check: user={}, TABLE_ENGINE implicit (table_engines_require_grant=false), engine={}",
                     current_user, parameter_str);
             }
@@ -725,7 +728,7 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
                 {
                     String privilege_str(privilege);
 
-                    LOG_DEBUG(::getLogger("ContextAccess"),
+                    LOG_DEBUG(ranger_log,
                         "Ranger check: user={}, privilege={}, db={}, table={}, column=",
                         current_user, privilege_str, db_str, table_str);
 
@@ -751,7 +754,7 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
                 {
                     String privilege_str(privilege);
 
-                    LOG_DEBUG(::getLogger("ContextAccess"),
+                    LOG_DEBUG(ranger_log,
                         "Ranger check: user={}, privilege={}, db={}.{}, columns={}",
                         current_user, privilege_str, db_str, table_str, column_strs.size());
 
@@ -763,7 +766,7 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
                         if (!column_allowed[i])
                         {
                             granted = false;
-                            LOG_DEBUG(::getLogger("ContextAccess"),
+                            LOG_DEBUG(ranger_log,
                                 "Ranger DENY: user={}, privilege={}, db={}.{}, column={}",
                                 current_user, privilege_str, db_str, table_str, column_strs[i]);
                             break;
@@ -779,16 +782,12 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
         {
             // Ranger not ready => deny (fail-closed)
             granted = false;
-            LOG_DEBUG(::getLogger("ContextAccess"), "Ranger not ready, denying access");
+            LOG_DEBUG(ranger_log, "Ranger not ready, denying access");
         }
     }
     else
     {
         // Native access check (Ranger disabled or grant_option check)
-        LOG_DEBUG(::getLogger("ContextAccess"),
-            "Using native access check (Ranger enabled={}, grant_option={})",
-            access_control->isRangerEnabled(), grant_option);
-
         if constexpr (wildcard)
         {
             if constexpr (grant_option)
