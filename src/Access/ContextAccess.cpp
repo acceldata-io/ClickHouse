@@ -9,6 +9,7 @@
 #include <Access/EnabledRolesInfo.h>
 #include <Access/EnabledSettings.h>
 #include <Access/SettingsProfilesInfo.h>
+#include <Access/RangerClient.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/Context.h>
 #include <Common/Exception.h>
@@ -84,6 +85,48 @@ namespace
 
     template <typename... OtherArgs>
     std::string_view getTableEngine(std::string_view arg1, const OtherArgs &...) { return arg1; }
+
+    /// IP of the original client for the Ranger audit event
+    String getClientIPForRanger(const ContextPtr & context)
+    {
+        if (!context)
+            return {};
+        const auto & client_info = context->getClientInfo();
+        for (const auto & address : {client_info.initial_address, client_info.current_address})
+        {
+            if (!address || address->family() == Poco::Net::SocketAddress::UNIX_LOCAL)
+                continue;
+            Poco::Net::IPAddress host = address->host();
+            if (host.isWildcard())
+                continue;
+            if (host.family() == Poco::Net::IPAddress::IPv6 && host.isIPv4Mapped())
+                host = Poco::Net::IPAddress(static_cast<const UInt8 *>(host.addr()) + 12, 4);
+            return host.toString();
+        }
+        return {};
+    }
+
+    /// Check access via Ranger (database, table, column level)
+    bool checkRangerSingle(
+        RangerClient * ranger_client,
+        const String & user_name,
+        const String & privilege,
+        const String & database,
+        const String & table,
+        const String & column,
+        String * reason_out = nullptr,
+        const String & parameter = {},
+        const String & client_ip = {})
+    {
+        if (!ranger_client || !ranger_client->isReady())
+        {
+            if (reason_out)
+                *reason_out = "agent not ready";
+            return false;
+        }
+
+        return ranger_client->checkAccess(user_name, privilege, database, table, column, reason_out, parameter, client_ip);
+    }
 }
 
 
@@ -635,19 +678,130 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
 
     auto acs = getAccessRightsWithImplicit();
     bool granted;
-    if constexpr (wildcard)
+
+    // Ranger integration: replace native grant check with Ranger call
+    // grant_option checks NEVER go to Ranger (they manage native grants)
+    if (access_control->isRangerEnabled() && !grant_option)
     {
-        if constexpr (grant_option)
-            granted = acs->hasGrantOptionWildcard(flags, args...);
+        /// LOG_* evaluates the logger expression before checking the level, and this runs on every check.
+        static const LoggerPtr ranger_log = ::getLogger("ContextAccess");
+
+        LOG_DEBUG(ranger_log, "Ranger enabled, checking authorization");
+
+        auto * ranger_client = access_control->getRangerClient();
+        if (ranger_client && ranger_client->isReady())
+        {
+            LOG_DEBUG(ranger_log, "Ranger client ready, performing check");
+
+            // Get current user (avoid shadow warning)
+            String current_user = getUserName();
+
+            // Build AccessRightsElement to extract database, table, columns
+            AccessRightsElement element(flags, args...);
+            String db_str(element.database);
+            String table_str(element.table);
+            String parameter_str(element.parameter);
+            const String client_ip = getClientIPForRanger(context);
+
+            // Get leaf privileges
+            auto keywords = flags.toKeywords();
+
+            // With table_engines_require_grant=false, native grants TABLE_ENGINE implicitly (non-source engines only), which the Ranger branch would skip, so apply it here.
+            // TODO: source engines (S3, URL, Kafka, ...) still go to Ranger as `create` on table_engine; map them to the `source` privilege like native.
+            const bool implicit_table_engine = flags == AccessType::TABLE_ENGINE
+                && !access_control->doesTableEnginesRequireGrant()
+                && acs->isGranted(flags, args...);
+
+            // Check each privilege with Ranger
+            granted = true;
+
+            if (implicit_table_engine)
+            {
+                LOG_DEBUG(ranger_log,
+                    "Ranger check: user={}, TABLE_ENGINE implicit (table_engines_require_grant=false), engine={}",
+                    current_user, parameter_str);
+            }
+            // If no columns specified, check at table level
+            else if (element.columns.empty())
+            {
+                for (const auto & privilege : keywords)
+                {
+                    String privilege_str(privilege);
+
+                    LOG_DEBUG(ranger_log,
+                        "Ranger check: user={}, privilege={}, db={}, table={}, column=",
+                        current_user, privilege_str, db_str, table_str);
+
+                    if (!checkRangerSingle(ranger_client, current_user, privilege_str,
+                                          db_str, table_str, "", nullptr, parameter_str, client_ip))
+                    {
+                        granted = false;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                // Check each (privilege × column) combination: one batched IPC round trip per privilege.
+                // All columns must be allowed, so the agent may stop at the first denied one.
+                std::vector<String> column_strs;
+                column_strs.reserve(element.columns.size());
+                for (const auto & column : element.columns)
+                    column_strs.emplace_back(column);
+
+                std::vector<UInt8> column_allowed;
+                for (const auto & privilege : keywords)
+                {
+                    String privilege_str(privilege);
+
+                    LOG_DEBUG(ranger_log,
+                        "Ranger check: user={}, privilege={}, db={}.{}, columns={}",
+                        current_user, privilege_str, db_str, table_str, column_strs.size());
+
+                    ranger_client->checkAccessBatch(
+                        current_user, privilege_str, db_str, table_str, column_strs, column_allowed, /* stop_on_deny = */ true, {}, client_ip);
+
+                    for (size_t i = 0; i < column_strs.size(); ++i)
+                    {
+                        if (!column_allowed[i])
+                        {
+                            granted = false;
+                            LOG_DEBUG(ranger_log,
+                                "Ranger DENY: user={}, privilege={}, db={}.{}, column={}",
+                                current_user, privilege_str, db_str, table_str, column_strs[i]);
+                            break;
+                        }
+                    }
+
+                    if (!granted)
+                        break;  // Stop checking other privileges if one column denied
+                }
+            }
+        }
         else
-            granted = acs->isGrantedWildcard(flags, args...);
+        {
+            // Ranger not ready => deny (fail-closed)
+            granted = false;
+            LOG_DEBUG(ranger_log, "Ranger not ready, denying access");
+        }
     }
     else
     {
-        if constexpr (grant_option)
-            granted = acs->hasGrantOption(flags, args...);
+        // Native access check (Ranger disabled or grant_option check)
+        if constexpr (wildcard)
+        {
+            if constexpr (grant_option)
+                granted = acs->hasGrantOptionWildcard(flags, args...);
+            else
+                granted = acs->isGrantedWildcard(flags, args...);
+        }
         else
-            granted = acs->isGranted(flags, args...);
+        {
+            if constexpr (grant_option)
+                granted = acs->hasGrantOption(flags, args...);
+            else
+                granted = acs->isGranted(flags, args...);
+        }
     }
 
     if (!granted)
@@ -838,6 +992,41 @@ bool ContextAccess::isGranted(const ContextPtr & context, const AccessFlags & fl
 bool ContextAccess::isGranted(const ContextPtr & context, const AccessFlags & flags, std::string_view database, std::string_view table, const Strings & columns) const { return checkAccessImpl<false, false, false>(context, flags, database, table, columns); }
 bool ContextAccess::isGranted(const ContextPtr & context, const AccessRightsElement & element) const { return checkAccessImpl<false, false, false>(context, element); }
 bool ContextAccess::isGranted(const ContextPtr & context, const AccessRightsElements & elements) const { return checkAccessImpl<false, false, false>(context, elements); }
+
+std::vector<UInt8> ContextAccess::isGrantedForEachColumn(
+    const ContextPtr & context, const AccessFlags & flags, std::string_view database, std::string_view table, const Strings & columns) const
+{
+    auto one_by_one = [&]
+    {
+        std::vector<UInt8> result;
+        result.reserve(columns.size());
+        for (const auto & column : columns)
+            result.push_back(isGranted(context, flags, database, table, column) ? 1 : 0);
+        return result;
+    };
+
+    /// Only the Ranger SELECT path is batched. Everything else (native grants, full access, a dropped user, temporary
+    /// tables, Ranger not ready => fail-closed deny) keeps the exact per-column behavior, including exceptions.
+    if (columns.size() < 2 || !(flags == AccessType::SELECT) || params.full_access || user_was_dropped || !access_control->isRangerEnabled())
+        return one_by_one();
+
+    auto * ranger_client = access_control->getRangerClient();
+    if (!ranger_client || !ranger_client->isReady())
+        return one_by_one();
+
+    const String db = database.empty() ? params.current_database : String(database);
+    if (db == DatabaseCatalog::TEMPORARY_DATABASE)
+        return one_by_one();
+
+    const auto keywords = flags.toKeywords();
+    if (keywords.size() != 1)
+        return one_by_one();
+
+    std::vector<UInt8> result;
+    ranger_client->checkAccessBatch(
+        getUserName(), String(keywords[0]), db, String(table), columns, result, /* stop_on_deny = */ false, {}, getClientIPForRanger(context));
+    return result;
+}
 
 bool ContextAccess::hasGrantOption(const ContextPtr & context, const AccessFlags & flags) const { return checkAccessImpl<false, true, false>(context, flags); }
 bool ContextAccess::hasGrantOption(const ContextPtr & context, const AccessFlags & flags, std::string_view database) const { return checkAccessImpl<false, true, false>(context, flags, database); }

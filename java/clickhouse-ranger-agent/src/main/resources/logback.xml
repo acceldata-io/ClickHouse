@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Default logging of the ClickHouse Ranger agent: WARN to stderr.
+
+  Why not the logback default: without this file logback logs everything at DEBUG, and Ranger's debug paths
+  (policy evaluation, request toString) cost ~10 ms of CPU per authorization check.
+  stdout is left alone: the supervisor reads the "READY ipc=..." line from it.
+
+  Debugging (restart the agent after changing it):
+    - quick:    add -DLOG_LEVEL=DEBUG to ranger.agent.jvm_opts (config.xml)
+    - one logger: replace the root level with e.g.  <logger name="org.apache.ranger.plugin.policyengine" level="DEBUG"/>
+    - full file:  -Dlogback.configurationFile=/path/to/logback.xml  (overrides this file)
+  A logback.xml in ranger.agent.conf_dir also wins over this one (conf_dir is first on the classpath).
+  This file is excluded from Maven resource filtering (pom.xml), so ${...} below is logback's, not Maven's.
+-->
+<configuration>
+  <appender name="STDERR" class="ch.qos.logback.core.ConsoleAppender">
+    <target>System.err</target>
+    <encoder>
+      <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n</pattern>
+    </encoder>
+  </appender>
+
+  <root level="${LOG_LEVEL:-WARN}">
+    <appender-ref ref="STDERR"/>
+  </root>
+</configuration>

@@ -33,6 +33,8 @@ namespace DB
 {
 class ContextAccess;
 class ContextAccessParams;
+class RangerClient;
+class RangerAgentSupervisor;
 struct User;
 using UserPtr = std::shared_ptr<const User>;
 class EnabledRoles;
@@ -257,6 +259,12 @@ public:
     bool getAllowExperimentalTierSettings() const;
     bool getAllowBetaTierSettings() const;
 
+    /// Ranger integration
+    bool isRangerEnabled() const;
+    void startRangerAgent();  /// Start agent process, blocks until READY
+    void prepareRangerShutdown();  /// Server is shutting down: an agent exit is no longer fail-stop
+    RangerClient * getRangerClient() const;
+
 private:
     class ContextAccessCache;
     class CustomSettingsPrefixes;
@@ -289,6 +297,11 @@ private:
     std::atomic_bool allow_experimental_tier_settings = true;
     std::atomic_bool allow_beta_tier_settings = true;
     std::atomic_bool enable_user_name_access_type = true;
+
+    /// Ranger integration
+    std::atomic_bool ranger_enabled = false;
+    std::unique_ptr<RangerClient> ranger_client;
+    std::unique_ptr<RangerAgentSupervisor> ranger_supervisor;
 };
 
 }
