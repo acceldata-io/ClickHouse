@@ -81,6 +81,9 @@ public:
     /// Before READY, all checkAccess() calls return false (deny).
     bool isReady() const { return ready.load(std::memory_order_acquire); }
 
+    /// Back to the not-ready state: every check is denied again (fail-closed). Called by RangerAgentSupervisor when
+    void markNotReady() { ready.store(false, std::memory_order_release); }
+
     /// Mark as ready and set port (called by RangerAgentSupervisor after READY).
     void setReady(UInt16 port_)
     {

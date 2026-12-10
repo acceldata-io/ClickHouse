@@ -86,6 +86,9 @@ private:
     /// Watch the agent process in a background thread.
     /// If agent exits while running (and not shutting_down), calls _exit(100).
     void watchAgent();
+
+    /// The agent is gone. Denies every check right away, then waits a short grace period for a shutdown request
+    void failStop(const String & reason);
 };
 
 }

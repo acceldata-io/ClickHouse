@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <unistd.h>
 #include <chrono>
+#include <fmt/format.h>
 
 namespace DB
 {
@@ -330,13 +331,11 @@ void RangerAgentSupervisor::watchAgent()
                 }
                 else
                 {
-                    // Unexpected exit - fail-stop
-                    LOG_FATAL(getLogger("RangerAgentSupervisor"),
-                        "Ranger agent (PID {}) has exited unexpectedly with code {}. "
-                        "ClickHouse cannot continue without authorization. Terminating.",
-                        agent_process->getPid(), exit_code);
-
-                    _exit(100);
+                    // Unexpected exit - fail-stop (returns only if a shutdown was requested within the grace period)
+                    failStop(fmt::format("Ranger agent (PID {}) has exited unexpectedly with code {}",
+                        agent_process->getPid(), exit_code));
+                    running.store(false, std::memory_order_release);
+                    return;
                 }
             }
         }
@@ -354,14 +353,41 @@ void RangerAgentSupervisor::watchAgent()
             return;
         }
 
-        LOG_FATAL(getLogger("RangerAgentSupervisor"),
-            "Ranger agent monitoring failed: {}. "
-            "ClickHouse cannot continue without authorization. Terminating.",
-            e.message());
-
-        // Flush logs and exit without running destructors
-        _exit(100);
+        failStop(fmt::format("Ranger agent monitoring failed: {}", e.message()));
+        running.store(false, std::memory_order_release);
     }
+}
+
+void RangerAgentSupervisor::failStop(const String & reason)
+{
+    client.markNotReady();
+
+    /// The agent can exit slightly before the server has processed the same SIGTERM (e.g. systemd stops the whole
+    /// cgroup), and the watcher polls only once a second. Give the server a moment to announce its shutdown before
+    /// treating this as a failure. Checks are already denied (fail-closed) during this time.
+    constexpr auto grace = std::chrono::seconds(3);
+    constexpr auto step = std::chrono::milliseconds(50);
+
+    LOG_ERROR(getLogger("RangerAgentSupervisor"),
+        "{}. Authorization is denied from now on; terminating unless the server is already shutting down (waiting up to {} s).",
+        reason, std::chrono::duration_cast<std::chrono::seconds>(grace).count());
+
+    for (auto waited = std::chrono::milliseconds(0); waited < grace; waited += step)
+    {
+        if (shutting_down.load(std::memory_order_acquire))
+        {
+            LOG_INFO(getLogger("RangerAgentSupervisor"), "The server is shutting down, not terminating because of: {}", reason);
+            return;
+        }
+        std::this_thread::sleep_for(step);
+    }
+
+    if (shutting_down.load(std::memory_order_acquire))
+        return;
+
+    LOG_FATAL(getLogger("RangerAgentSupervisor"), "{}. ClickHouse cannot continue without authorization. Terminating.", reason);
+
+    _exit(100);
 }
 
 void RangerAgentSupervisor::start()

@@ -2696,6 +2696,8 @@ try
         SCOPE_EXIT_SAFE({
             LOG_DEBUG(log, "Received termination signal.");
 
+            access_control.prepareRangerShutdown();
+
             CurrentMetrics::set(CurrentMetrics::IsServerShuttingDown, 1);
 
             /// Stop reloading of the main config. This must be done before everything else because it
