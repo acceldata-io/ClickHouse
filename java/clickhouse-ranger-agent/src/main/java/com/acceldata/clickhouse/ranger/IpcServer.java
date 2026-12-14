@@ -93,9 +93,12 @@ public final class IpcServer implements AutoCloseable {
             sock.setTcpNoDelay(true);
             String line;
             while ((line = readLine(in)) != null) {
+                LatencyStats.requestStart();
                 String response = handler.handle(line);
+                long writeStart = LatencyStats.now();
                 out.write((response + "\n").getBytes(StandardCharsets.UTF_8));
                 out.flush();
+                LatencyStats.requestEnd(writeStart);
             }
         } catch (IOException e) {
             // idle timeout, oversize line or client gone: just drop the connection
@@ -107,12 +110,19 @@ public final class IpcServer implements AutoCloseable {
     static String readLine(InputStream in) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream(128);
         int b;
+        boolean first = true;
         while ((b = in.read()) != -1) {
+            if (LatencyStats.ENABLED && first) {   // idle waiting for the first byte is not part of the line read
+                LatencyStats.firstByte();
+                first = false;
+            }
             if (b == '\n') {
                 byte[] bytes = buf.toByteArray();
                 int len = bytes.length;
                 if (len > 0 && bytes[len - 1] == '\r') len--;
-                return new String(bytes, 0, len, StandardCharsets.UTF_8);
+                String result = new String(bytes, 0, len, StandardCharsets.UTF_8);
+                LatencyStats.lineEnd();
+                return result;
             }
             if (buf.size() >= MAX_LINE_BYTES) throw new IOException("line too long");
             buf.write(b);

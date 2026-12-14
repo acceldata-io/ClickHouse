@@ -27,7 +27,7 @@ public class ClickHouseAuthorizer implements AccessChecker {
     /** Loads ranger-clickhouse-security.xml / ranger-clickhouse-audit.xml from the classpath and starts policy polling. */
     public void init() {
         // Same order as Kudu's RangerKuduAuthorizer: set the audit handler, then init.
-        plugin.setResultProcessor(new RangerDefaultAuditHandler());
+        plugin.setResultProcessor(LatencyStats.ENABLED ? new TimedAuditHandler() : new RangerDefaultAuditHandler());
         plugin.init();
     }
 
@@ -61,12 +61,16 @@ public class ClickHouseAuthorizer implements AccessChecker {
             if (e.getValue() != null) resource.setValue(e.getKey(), e.getValue());
         }
 
+        long groupsStart = LatencyStats.now();
         Set<String> userGroups = groups != null ? groups : resolveGroups(user);
+        LatencyStats.since(LatencyStats.GROUPS, groupsStart);
         RangerAccessRequestImpl request =
             new RangerAccessRequestImpl(resource, accessType, user, userGroups, null);
         if (clientIp != null) request.setClientIPAddress(clientIp);
 
+        long pluginStart = LatencyStats.pluginStart();
         RangerAccessResult result = plugin.isAccessAllowed(request);
+        LatencyStats.pluginEnd(pluginStart);
         // No matching policy => result is null or not allowed => deny (fail-closed).
         return result != null && result.getIsAllowed();
     }

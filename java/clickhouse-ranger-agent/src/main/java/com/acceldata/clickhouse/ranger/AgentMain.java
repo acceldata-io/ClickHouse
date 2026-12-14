@@ -40,6 +40,11 @@ public class AgentMain {
         boolean supervised = Arrays.asList(args).contains("--supervised");
         boolean daemon = Arrays.asList(args).contains("--daemon");
 
+        if (LatencyStats.ENABLED) {
+            System.err.println("Agent timing enabled (-Dagent.timing=true): a latency summary is printed every "
+                + LatencyStats.REPORT_EVERY + " requests");
+        }
+
         // 1) Read agent configuration from system properties (passed by C++ supervisor)
         String host = System.getProperty("agent.host", "127.0.0.1");
         int port = Integer.getInteger("agent.port", 9092);

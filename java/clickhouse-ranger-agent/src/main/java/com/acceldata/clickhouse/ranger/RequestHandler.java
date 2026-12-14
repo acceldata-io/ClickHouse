@@ -61,8 +61,10 @@ public final class RequestHandler {
         try {
             if (line == null || line.isEmpty()) return deny("empty request");
             String[] f = line.split("\t", -1);
+            LatencyStats.command(f[0]);
             switch (f[0]) {
                 case "PING":
+                    LatencyStats.parsed(null, null, 0);
                     return "PONG";
                 case "REFRESH":
                     checker.refreshPolicies();
@@ -92,18 +94,19 @@ public final class RequestHandler {
         String clientIp = f.length > 8 ? emptyToNull(f[8].trim()) : null;
 
         boolean wantVersion = f.length > 9 && f[9].equals("V");
+        LatencyStats.parsed(database, table, 1);
 
         if (user.isEmpty()) return deny("user required");
         if (table == null && column != null) return deny("column given without table");
 
-        String before = wantVersion ? checker.getPolicyVersion() : null;
+        String before = wantVersion ? policyVersion() : null;
         String result = evaluate(user, privileges, database, table, column, groups, parameter, clientIp);
         return withVersion(result, before);
     }
 
     /** Appends "\tv=<version>" if the version is known and did not change during the decision. */
     private String withVersion(String result, String versionBefore) {
-        if (versionBefore == null || !versionBefore.equals(checker.getPolicyVersion())) return result;
+        if (versionBefore == null || !versionBefore.equals(policyVersion())) return result;
         return result + "\tv=" + versionBefore;
     }
 
@@ -119,11 +122,12 @@ public final class RequestHandler {
         Set<String> groups = parseGroups(f[6]);
         String parameter = emptyToNull(f[7]);
         String clientIp = emptyToNull(f[8].trim());
+        LatencyStats.parsed(database, table, f.length - 9);
 
         if (user.isEmpty()) return deny("user required");
         if (table == null) return deny("table required for a column batch");
 
-        String versionBefore = checker.getPolicyVersion();   // read BEFORE deciding: a refresh in between voids the version
+        String versionBefore = policyVersion();   // read BEFORE deciding: a refresh in between voids the version
         StringBuilder out = new StringBuilder("BATCH\t");
         boolean denied = false;
         boolean failed = false;
@@ -140,7 +144,7 @@ public final class RequestHandler {
             if (r == 'D') denied = true;
             out.append(r);
         }
-        if (!failed && versionBefore != null && versionBefore.equals(checker.getPolicyVersion()))
+        if (!failed && versionBefore != null && versionBefore.equals(policyVersion()))
             out.append('\t').append(versionBefore);
         return out.toString();
     }
@@ -148,18 +152,27 @@ public final class RequestHandler {
     /** Decision for one (privileges, resource): "ALLOW" or a "DENY\treason" line. All privileges must be allowed. */
     private String evaluate(String user, String privileges, String database, String table, String column,
                             Set<String> groups, String parameter, String clientIp) {
+        long mt = LatencyStats.now();
         List<String> accessTypes = PrivilegeMapper.mapAll(privileges);
+        LatencyStats.since(LatencyStats.MAPPING, mt);
         if (accessTypes == null) {
             decision(user, privileges, database, table, column, "DENY(unmapped)");
             return deny("privilege not supported: " + privileges);
         }
+        mt = LatencyStats.now();
         String[] names = privileges.split(",", -1);
+        LatencyStats.since(LatencyStats.MAPPING, mt);
         boolean allImplicit = true;
         for (int i = 0; i < accessTypes.size(); i++) {
             String accessType = accessTypes.get(i);
-            if (PrivilegeMapper.isImplicitSelect(names[i], database, table)) continue;   // natively granted to everyone
+            mt = LatencyStats.now();
+            boolean implicit = PrivilegeMapper.isImplicitSelect(names[i], database, table);
+            LatencyStats.since(LatencyStats.MAPPING, mt);
+            if (implicit) continue;   // natively granted to everyone
             allImplicit = false;
+            mt = LatencyStats.now();
             Map<String, String> resource = PrivilegeMapper.buildResource(names[i], database, table, column, parameter);
+            LatencyStats.since(LatencyStats.MAPPING, mt);
             if (resource == null) {
                 decision(user, privileges, database, table, column, "DENY(no database)");
                 return deny("privilege requires a database or table: " + names[i].trim());
@@ -171,6 +184,14 @@ public final class RequestHandler {
         }
         decision(user, privileges, database, table, column, allImplicit ? "ALLOW(implicit)" : "ALLOW");
         return "ALLOW";
+    }
+
+    /** checker.getPolicyVersion(), timed when -Dagent.timing=true (see LatencyStats). */
+    private String policyVersion() {
+        long t = LatencyStats.now();
+        String v = checker.getPolicyVersion();
+        LatencyStats.since(LatencyStats.VERSION, t);
+        return v;
     }
 
     private static Set<String> parseGroups(String s) {
