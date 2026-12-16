@@ -681,7 +681,8 @@ bool ContextAccess::checkAccessImplHelper(const ContextPtr & context, AccessFlag
 
     // Ranger integration: replace native grant check with Ranger call
     // grant_option checks NEVER go to Ranger (they manage native grants)
-    if (access_control->isRangerEnabled() && !grant_option)
+    // Wildcard checks (CHECK GRANT ... ON db.t*) are not sent to Ranger
+    if (access_control->isRangerEnabled() && !grant_option && !wildcard)
     {
         /// LOG_* evaluates the logger expression before checking the level, and this runs on every check.
         static const LoggerPtr ranger_log = ::getLogger("ContextAccess");
