@@ -24,13 +24,18 @@ ninja -C build clickhouse                           # Builds C++ + Java jar
 cmake -B build -DRANGER_VERSION=2.9.0 && ninja -C build clickhouse
 ```
 
-Output: `target/clickhouse-ranger-agent-0.1.0-SNAPSHOT.jar` (shaded jar, ~88MB)
+Output: `target/clickhouse-ranger-agent.jar` (shaded jar, ~88MB)
 
 **Note:** The jar is part of the ClickHouse distribution. Whether Ranger is used at runtime
 is controlled by `config.xml` (`ranger.enabled=true/false`), not at build time.
 
 ## Run
-    java -cp conf:target/clickhouse-ranger-agent-0.1.0-SNAPSHOT.jar com.acceldata.clickhouse.ranger.AgentMain [--daemon]
+    java -cp <conf_dir>:target/clickhouse-ranger-agent.jar com.acceldata.clickhouse.ranger.AgentMain [--daemon]
+`<conf_dir>` is `ranger.agent.conf_dir` (the Ambari mpack writes `ranger-clickhouse-security.xml`, `ranger-clickhouse-audit.xml`
+and `ranger-clickhouse-policymgr-ssl.xml` there). The repo ships no config files; for a manual run create the three files
+yourself, plus a `core-site.xml` if Kerberos is used. Tags are not used; to silence tag noise set
+`ranger.plugin.clickhouse.disable.tag.retriever` and `ranger.plugin.clickhouse.disable.tag.policy.evaluation` to `true`
+in `ranger-clickhouse-security.xml`.
 Options (-D): agent.host=127.0.0.1, agent.port=9092, agent.principal + agent.keytab (Kerberos keytab login;
 without them the kinit ticket cache is used), agent.log.decisions (default false: one INFO line per decision).
 If Kerberos is enabled (core-site.xml) and login fails, the agent exits instead of silently using SIMPLE auth.
@@ -67,8 +72,3 @@ CREATE*/DROP*/SHOW* (database/table/view/dictionary)->create/drop/show. Everythi
     javac -d /tmp/t src/main/java/com/acceldata/clickhouse/ranger/{AccessChecker,PrivilegeMapper,RequestHandler,IpcServer}.java \
           src/test/java/com/acceldata/clickhouse/ranger/ProtocolSelfTest.java
     java -cp /tmp/t com.acceldata.clickhouse.ranger.ProtocolSelfTest
-
-## conf (Stage 1 files are unchanged)
-Optional: silence tag noise (not used in the MVP) by adding to ranger-clickhouse-security.xml:
-    ranger.plugin.clickhouse.disable.tag.retriever = true
-    ranger.plugin.clickhouse.disable.tag.policy.evaluation = true
