@@ -62,7 +62,9 @@ start when several are on the classpath (`mvn dependency:tree | grep -E 'logback
     CHECK  user  privileges  database  table  column  [groups [parameter [clientIp]]]  -> ALLOW | DENY<TAB>reason
     PING -> PONG        REFRESH -> OK
 privileges = comma-separated ClickHouse privilege names; ALL must be allowed. Empty table/column = not given.
-Database is required (global-level checks are denied in the MVP). Unmapped privilege => DENY.
+Database is required, except global SHOW DICTIONARIES / UNDROP TABLE, evaluated as `{database=*}` (per-database deny
+policies are not consulted for them). Other global checks (SHOW DATABASES / TABLES / COLUMNS) are denied, so ClickHouse
+checks each database instead. Unmapped privilege => DENY.
 
 ## Privilege mapping (MVP) - see PrivilegeMapper
 SELECT->select, INSERT->insert, ALTER UPDATE->update, ALTER DELETE->delete, other ALTER*->alter,

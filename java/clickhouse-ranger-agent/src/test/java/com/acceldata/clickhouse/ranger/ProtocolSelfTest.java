@@ -73,6 +73,22 @@ public class ProtocolSelfTest {
         eq("unmapped privilege", "DENY\tprivilege not supported: ROLE ADMIN", h.handle("CHECK\tclickhouse\tROLE ADMIN\tdb1\tt1\t"));
         eq("SELECT no database", "DENY\tprivilege requires a database or table: SELECT", h.handle("CHECK\tclickhouse\tSELECT\t\t\t"));
         eq("INSERT no database", "DENY\tprivilege requires a database or table: INSERT", h.handle("CHECK\tclickhouse\tINSERT\t\t\t"));
+        // Global SHOW DICTIONARIES / UNDROP TABLE (no database) are evaluated as {database=*}
+        f.resources.clear();
+        eq("global SHOW DICTIONARIES", "ALLOW", h.handle("CHECK\tadmin\tSHOW DICTIONARIES\t\t\t"));
+        eq("global SHOW DICTIONARIES resource", Arrays.asList("show {database=*}"), f.resources);
+        eq("global SHOW DICTIONARIES denied", "DENY\tdenied by Ranger: show", h.handle("CHECK\tnobody\tSHOW DICTIONARIES\t\t\t"));
+        f.resources.clear();
+        eq("global UNDROP TABLE", "ALLOW", h.handle("CHECK\tclickhouse\tUNDROP TABLE\t\t\t"));
+        eq("global UNDROP TABLE resource", Arrays.asList("create {database=*}"), f.resources);
+        eq("global UNDROP TABLE denied", "DENY\tdenied by Ranger: create", h.handle("CHECK\tadmin\tUNDROP TABLE\t\t\t"));
+        eq("global SHOW DICTIONARIES with table is malformed", "DENY\tprivilege requires a database or table: SHOW DICTIONARIES", h.handle("CHECK\tadmin\tSHOW DICTIONARIES\t\tt1\t"));
+        // Other global SHOW checks are denied before the plugin
+        for (String g : new String[]{"SHOW", "SHOW DATABASES", "SHOW TABLES", "SHOW COLUMNS"}) {
+            f.resources.clear();
+            eq("global " + g + " denied", "DENY\tprivilege requires a database or table: " + g, h.handle("CHECK\tadmin\t" + g + "\t\t\t"));
+            eq("global " + g + " no plugin call", 0, f.resources.size());
+        }
         eq("empty list item", true, h.handle("CHECK\tclickhouse\tSELECT,\tdb1\tt1\t").startsWith("DENY"));
         String[][] nodb = {
             {"CREATE FUNCTION", "", "create {global=*}"},

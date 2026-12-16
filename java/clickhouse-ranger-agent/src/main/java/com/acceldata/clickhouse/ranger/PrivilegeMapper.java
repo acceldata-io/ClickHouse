@@ -279,6 +279,12 @@ public final class PrivilegeMapper {
     private static final Set<String> TEMP_TABLE = Set.of("CREATE_TEMPORARY_TABLE", "CREATE_ARBITRARY_TEMPORARY_TABLE");
 
     /**
+     * Global checks evaluated as {database=*}: only those with no per-database fallback in ClickHouse.
+     * Other global SHOW checks stay denied so ClickHouse checks each database and deny policies apply.
+     */
+    private static final Set<String> GLOBAL_AS_ANY_DATABASE = Set.of("SHOW_DICTIONARIES", "UNDROP_TABLE");
+
+    /**
      * Builds the Ranger resource (name -> value) for one privilege.
      * Returns null when the privilege needs a database (or table) but none was given.
      *
@@ -316,7 +322,14 @@ public final class PrivilegeMapper {
                 r.put(RES_TABLE_ENGINE, param);
                 return r;
             default:
-                if (database == null || database.isEmpty()) return null;
+                if (database == null || database.isEmpty()) {
+                    // Global check: needs a policy on database=*. Other privileges need a database.
+                    if (GLOBAL_AS_ANY_DATABASE.contains(p) && (table == null || table.isEmpty())) {
+                        r.put(RES_DATABASE, "*");
+                        return r;
+                    }
+                    return null;
+                }
                 r.put(RES_DATABASE, database);
                 if (table != null && !table.isEmpty()) {
                     r.put(RES_TABLE, table);
