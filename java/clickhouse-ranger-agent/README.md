@@ -70,7 +70,12 @@ checks each database instead. Unmapped privilege => DENY.
 SELECT->select, INSERT->insert, ALTER UPDATE->update, ALTER DELETE->delete, other ALTER*->alter,
 CREATE*/DROP*/SHOW* (database/table/view/dictionary)->create/drop/show. Everything else => DENY.
 
-## Offline self test (no Ranger/Hadoop needed)
-    javac -d /tmp/t src/main/java/com/acceldata/clickhouse/ranger/{AccessChecker,PrivilegeMapper,RequestHandler,IpcServer}.java \
-          src/test/java/com/acceldata/clickhouse/ranger/ProtocolSelfTest.java
-    java -cp /tmp/t com.acceldata.clickhouse.ranger.ProtocolSelfTest
+## Tests (JUnit 4, run by Maven surefire)
+`mvn package` (also the CMake / ClickHouse build) runs `ProtocolSelfTest` before packaging; a failing test fails the build.
+It needs no Ranger/Hadoop service and no fixed port (an in-process fake policy and loopback TCP on an ephemeral port).
+
+    mvn test                              # all tests
+    mvn test -Dtest=ProtocolSelfTest      # this class (add #method for one test)
+
+For local development only, skip the tests with `-DskipTests` (`mvn package -DskipTests`). Never use it in a release build;
+the CMake build does not pass it. `-Dmaven.test.skip=true` also skips compiling the tests.

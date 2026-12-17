@@ -11,11 +11,13 @@ if(MVN_EXECUTABLE)
     set(JAVA_AGENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/clickhouse-ranger-agent")
     set(RANGER_AGENT_JAR "${JAVA_AGENT_DIR}/target/clickhouse-ranger-agent.jar")
 
-    # Build the Ranger agent jar (incremental: Maven handles staleness)
+    # Build the Ranger agent jar (incremental: Maven handles staleness).
+    # `mvn package` runs the agent's JUnit tests (surefire, pom.xml) before packaging. A failing test makes mvn exit
+    # non-zero, which fails this command and so the ClickHouse build. Do not add -DskipTests here.
     # Output file for dependency tracking
     add_custom_command(
         OUTPUT ${RANGER_AGENT_JAR}
-        COMMAND ${MVN_EXECUTABLE} -q package -DskipTests
+        COMMAND ${MVN_EXECUTABLE} -q package
         WORKING_DIRECTORY "${JAVA_AGENT_DIR}"
         COMMENT "Building Ranger agent"
         DEPENDS ${JAVA_AGENT_DIR}/pom.xml
@@ -25,6 +27,7 @@ if(MVN_EXECUTABLE)
                 ${JAVA_AGENT_DIR}/src/main/java/com/acceldata/clickhouse/ranger/IpcServer.java
                 ${JAVA_AGENT_DIR}/src/main/java/com/acceldata/clickhouse/ranger/PrivilegeMapper.java
                 ${JAVA_AGENT_DIR}/src/main/java/com/acceldata/clickhouse/ranger/RequestHandler.java
+                ${JAVA_AGENT_DIR}/src/test/java/com/acceldata/clickhouse/ranger/ProtocolSelfTest.java
     )
 
     # Create target that clickhouse can depend on
