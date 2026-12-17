@@ -1220,6 +1220,8 @@ try
     /// NOTE: global context should be destroyed *before* GlobalThreadPool::shutdown()
     /// Otherwise GlobalThreadPool::shutdown() will hang, since Context holds some threads.
     SCOPE_EXIT({
+        global_context->getAccessControl().prepareRangerShutdown();
+
         async_metrics.stop();
 
         /** Ask to cancel background jobs all table engines,
@@ -2540,6 +2542,27 @@ try
     {
         attachSystemTablesAsync(global_context, *DatabaseCatalog::instance().getSystemDatabase(), async_metrics);
 
+        // Start Ranger agent BEFORE opening any listening sockets
+        if (global_context->getAccessControl().isRangerEnabled())
+        {
+            LOG_INFO(log, "Starting Ranger agent...");
+            try
+            {
+                global_context->getAccessControl().startRangerAgent();
+                LOG_INFO(log, "Ranger agent is ready and ClickHouse authorization is now delegated to Ranger.");
+            }
+            catch (const Exception & e)
+            {
+                LOG_FATAL(log, "Failed to start Ranger agent: {}. ClickHouse cannot start without authorization.", e.message());
+
+                // Exit immediately without running destructors (like watcher fail-stop)
+                // Using _exit(100) prevents segfault from background threads accessing
+                // destroyed globals during static destructor cleanup.
+                // Agent process will die when stdin closes (supervised mode).
+                _exit(100);
+            }
+        }
+
         {
             std::lock_guard lock(servers_lock);
             createServers(config(), listen_hosts, listen_try, server_pool, async_metrics, servers);
@@ -2672,6 +2695,8 @@ try
 
         SCOPE_EXIT_SAFE({
             LOG_DEBUG(log, "Received termination signal.");
+
+            access_control.prepareRangerShutdown();
 
             CurrentMetrics::set(CurrentMetrics::IsServerShuttingDown, 1);
 

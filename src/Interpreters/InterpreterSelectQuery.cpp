@@ -397,9 +397,14 @@ void checkAccessRightsForSelect(
         /// because `required_columns` will contain the name of a column of minimum size (see TreeRewriterResult::collectUsedColumns())
         /// which is probably not the same column as the column the current user has access to.
         auto access = context->getAccess();
+        Strings all_column_names;
         for (const auto & column : table_metadata->getColumns())
+            all_column_names.push_back(column.name);
+
+        /// One batched check instead of one per column (matters with an external authorizer such as Ranger).
+        for (UInt8 column_granted : access->isGrantedForEachColumn(AccessType::SELECT, table_id.database_name, table_id.table_name, all_column_names))
         {
-            if (access->isGranted(AccessType::SELECT, table_id.database_name, table_id.table_name, column.name))
+            if (column_granted)
                 return;
         }
         throw Exception(

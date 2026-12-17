@@ -100,6 +100,11 @@ public:
     bool isGranted(const ContextPtr & context, const AccessRightsElement & element) const;
     bool isGranted(const ContextPtr & context, const AccessRightsElements & elements) const;
 
+    /// Same as calling isGranted(flags, database, table, column) for every column, and returns one result per column
+    /// (1 = granted), in order. With Ranger enabled and flags == SELECT the columns are checked in a single IPC round
+    /// trip instead of one per column; in every other case it simply calls isGranted() per column.
+    std::vector<UInt8> isGrantedForEachColumn(const ContextPtr & context, const AccessFlags & flags, std::string_view database, std::string_view table, const Strings & columns) const;
+
     bool hasGrantOption(const ContextPtr & context, const AccessFlags & flags) const;
     bool hasGrantOption(const ContextPtr & context, const AccessFlags & flags, std::string_view database) const;
     bool hasGrantOption(const ContextPtr & context, const AccessFlags & flags, std::string_view database, std::string_view table) const;
@@ -279,6 +284,7 @@ public:
     ALWAYS_INLINE bool isGranted(const AccessFlags & flags, std::string_view database, std::string_view table, const Strings & columns) const { return access->isGranted(context, flags, database, table, columns); }
     ALWAYS_INLINE bool isGranted(const AccessRightsElement & element) const { return access->isGranted(context, element); }
     ALWAYS_INLINE bool isGranted(const AccessRightsElements & elements) const { return access->isGranted(context, elements); }
+    ALWAYS_INLINE std::vector<UInt8> isGrantedForEachColumn(const AccessFlags & flags, std::string_view database, std::string_view table, const Strings & columns) const { return access->isGrantedForEachColumn(context, flags, database, table, columns); }
 
     ALWAYS_INLINE bool hasGrantOption(const AccessFlags & flags) const { return access->hasGrantOption(context, flags); }
     ALWAYS_INLINE bool hasGrantOption(const AccessFlags & flags, std::string_view database) const { return access->hasGrantOption(context, flags, database); }

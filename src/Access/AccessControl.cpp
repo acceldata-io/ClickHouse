@@ -1,4 +1,5 @@
 #include <Access/AccessControl.h>
+#include <algorithm>
 #include <Access/MultipleAccessStorage.h>
 #include <Access/MemoryAccessStorage.h>
 #include <Access/ReplicatedAccessStorage.h>
@@ -18,6 +19,8 @@
 #include <Access/AccessChangesNotifier.h>
 #include <Access/AccessBackup.h>
 #include <Access/resolveSetting.h>
+#include <Access/RangerClient.h>
+#include <Access/RangerAgentSupervisor.h>
 #include <Backups/BackupEntriesCollector.h>
 #include <Backups/RestorerFromBackup.h>
 #include <Core/Settings.h>
@@ -41,6 +44,7 @@ namespace ErrorCodes
     extern const int REQUIRED_PASSWORD;
     extern const int CANNOT_COMPILE_REGEXP;
     extern const int BAD_ARGUMENTS;
+    extern const int LOGICAL_ERROR;
 }
 
 namespace
@@ -312,6 +316,57 @@ void AccessControl::setupFromMainConfig(const Poco::Util::AbstractConfiguration 
     addStoragesFromMainConfig(config_, config_path_, get_zookeeper_function_);
 
     role_cache = std::make_unique<RoleCache>(*this, config_.getInt("access_control_improvements.role_cache_expiration_time_seconds", 600));
+
+    /// Ranger integration setup (early spawn, wait late - done in startRangerAgent)
+    if (config_.getBool("ranger.enabled", false))
+    {
+        ranger_enabled.store(true, std::memory_order_release);
+
+        // Read Ranger configuration
+        RangerClient::Config client_config;
+        client_config.host = config_.getString("ranger.agent.host", "127.0.0.1");
+        client_config.port = config_.getUInt("ranger.agent.port", 9092);
+        client_config.connect_timeout_ms = config_.getUInt("ranger.connect_timeout_ms", 2000);
+        client_config.send_timeout_ms = config_.getUInt("ranger.send_timeout_ms", 2000);
+        client_config.receive_timeout_ms = config_.getUInt("ranger.receive_timeout_ms", 2000);
+        client_config.max_connections = std::max<UInt32>(1, config_.getUInt("ranger.max_connections", 32));
+        // Decision cache: off by default, see RangerDecisionCache.h for the staleness/audit trade-off.
+        client_config.decision_cache_enabled = config_.getBool("ranger.decision_cache.enabled", false);
+        client_config.decision_cache_ttl_ms = config_.getUInt("ranger.decision_cache.ttl_ms", 5000);
+        client_config.decision_cache_max_entries = config_.getUInt64("ranger.decision_cache.max_entries", 10000);
+
+        // Create RangerClient
+        ranger_client = std::make_unique<RangerClient>(client_config);
+
+        // Read agent configuration
+        RangerAgentSupervisor::Config supervisor_config;
+        /// Required keys: fail at startup with a message that names the key.
+        auto get_required_agent_setting = [&](const char * key)
+        {
+            String value = config_.getString(key, "");
+            if (value.empty())
+                throw Exception(
+                    ErrorCodes::BAD_ARGUMENTS,
+                    "Ranger is enabled (ranger.enabled=true) but the required setting '{}' is missing or empty in the server config",
+                    key);
+            return value;
+        };
+        supervisor_config.java_path = get_required_agent_setting("ranger.agent.java");
+        supervisor_config.jar_path = get_required_agent_setting("ranger.agent.jar");
+        supervisor_config.conf_dir = get_required_agent_setting("ranger.agent.conf_dir");
+        supervisor_config.jvm_opts = config_.getString("ranger.agent.jvm_opts", "");
+        supervisor_config.main_class = config_.getString("ranger.agent.main_class", "com.acceldata.clickhouse.ranger.AgentMain");
+        supervisor_config.host = client_config.host;  // Same as client (single source of truth)
+        supervisor_config.port = client_config.port;  // Same as client (single source of truth)
+        supervisor_config.principal = config_.getString("ranger.agent.principal", "");
+        supervisor_config.keytab_path = config_.getString("ranger.agent.keytab", "");
+        supervisor_config.start_timeout_ms = config_.getUInt("ranger.agent.start_timeout_ms", 10000);
+
+        // Create supervisor (agent will be started later in startRangerAgent)
+        ranger_supervisor = std::make_unique<RangerAgentSupervisor>(supervisor_config, *ranger_client);
+
+        LOG_INFO(::getLogger("AccessControl"), "Ranger integration configured (agent will be started before serving)");
+    }
 }
 
 
@@ -924,5 +979,33 @@ bool AccessControl::getAllowExperimentalTierSettings() const
 bool AccessControl::getAllowBetaTierSettings() const
 {
     return allow_beta_tier_settings;
+}
+
+bool AccessControl::isRangerEnabled() const
+{
+    return ranger_enabled.load(std::memory_order_acquire);
+}
+
+void AccessControl::startRangerAgent()
+{
+    if (!isRangerEnabled())
+        return;
+
+    if (!ranger_supervisor)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Ranger supervisor not initialized");
+
+    // Start agent and wait for READY (blocks until READY or timeout)
+    ranger_supervisor->start();
+}
+
+void AccessControl::prepareRangerShutdown()
+{
+    if (ranger_supervisor)
+        ranger_supervisor->prepareShutdown();
+}
+
+RangerClient * AccessControl::getRangerClient() const
+{
+    return ranger_client.get();
 }
 }

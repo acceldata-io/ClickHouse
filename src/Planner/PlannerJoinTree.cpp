@@ -155,10 +155,16 @@ NameSet checkAccessRights(const TableNode & table_node, const Names & column_nam
           * one table column is accessible.
           */
         auto access = query_context->getAccess();
+        Strings all_column_names;
         for (const auto & column : storage_snapshot->metadata->getColumns())
+            all_column_names.push_back(column.name);
+
+        /// One batched check instead of one per column (matters with an external authorizer such as Ranger).
+        auto column_granted = access->isGrantedForEachColumn(AccessType::SELECT, storage_id.database_name, storage_id.table_name, all_column_names);
+        for (size_t i = 0; i < all_column_names.size(); ++i)
         {
-            if (access->isGranted(AccessType::SELECT, storage_id.database_name, storage_id.table_name, column.name))
-                accessible_columns.insert(column.name);
+            if (column_granted[i])
+                accessible_columns.insert(all_column_names[i]);
         }
 
         if (accessible_columns.empty())

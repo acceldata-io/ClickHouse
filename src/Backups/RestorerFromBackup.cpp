@@ -7,6 +7,7 @@
 #include <Backups/BackupUtils.h>
 #include <Backups/DDLAdjustingForBackupVisitor.h>
 #include <Access/AccessBackup.h>
+#include <Access/AccessControl.h>
 #include <Access/AccessRights.h>
 #include <Access/ContextAccess.h>
 #include <Parsers/ParserCreateQuery.h>
@@ -723,9 +724,13 @@ void RestorerFromBackup::checkAccessForObjectsFoundInBackup() const
     /// GRANT SELECT ON *.*
     /// REVOKE SELECT FROM systems.*
     const auto & required_access_rights = AccessRights{required_access};
-    const auto & current_user_access_rights = context->getAccess()->getAccessRightsWithImplicit();
-    if (current_user_access_rights->contains(required_access_rights))
-        return;
+
+    if (!context->getAccessControl().isRangerEnabled())
+    {
+        const auto & current_user_access_rights = context->getAccess()->getAccessRightsWithImplicit();
+        if (current_user_access_rights->contains(required_access_rights))
+            return;
+    }
 
     query_context->checkAccess(required_access_rights.getElements());
 }
