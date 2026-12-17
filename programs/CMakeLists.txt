@@ -302,3 +302,8 @@ else()
         )
     endforeach()
 endif ()
+
+# Ensure Ranger agent jar is built with clickhouse binary
+if (TARGET ranger-agent-jar)
+    add_dependencies(clickhouse ranger-agent-jar)
+endif()

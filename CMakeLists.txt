@@ -583,6 +583,7 @@ add_subdirectory (src)
 if (LEXER_STANDALONE_BUILD)
     add_subdirectory(tests/lexer)
 endif ()
+add_subdirectory (java)
 add_subdirectory (programs)
 add_subdirectory (utils)
 
