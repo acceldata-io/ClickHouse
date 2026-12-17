@@ -1,11 +1,16 @@
 #pragma once
 
 #include <base/types.h>
+#include <Common/Exception.h>
+#include <Common/MemoryTrackerBlockerInThread.h>
+#include <Common/logger_useful.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -26,6 +31,13 @@ namespace DB
 ///    must be audited.
 /// `ttl_ms` is clamped to max_ttl_ms (30 s, the policy polling interval): a longer TTL would only add staleness on top
 /// of the polling delay.
+/// `max_entries` is clamped to max_max_entries (1M). Measured cost is about 180-410 bytes per entry (the key is stored
+/// twice, in the LRU list and in the index): ~2.5 MB at the default 10000, ~0.2-0.4 GB at the clamp.
+///
+/// Memory: entries belong to the server, not to the query that inserts or evicts them, so all node allocations and frees
+/// run under MemoryTrackerBlockerInThread (query/user trackers skipped; the global tracker still counts and enforces
+/// max_server_memory_usage). put() and observeVersion() are best effort and never throw into the authorization check;
+/// a failure only means the decision is not cached (counted, logged at most once per minute).
 ///
 /// Correctness rules:
 ///  - only decisions the agent explicitly answered, together with the policy version they were made under, are cached;
@@ -45,15 +57,53 @@ public:
     };
 
     static constexpr UInt32 max_ttl_ms = 30000;
+    static constexpr size_t max_max_entries = 1'000'000;
 
     using Clock = std::function<std::chrono::steady_clock::time_point()>;
 
     explicit RangerDecisionCache(const Config & config_, Clock clock_ = [] { return std::chrono::steady_clock::now(); })
         : enabled_(config_.enabled && config_.max_entries > 0 && config_.ttl_ms > 0)
         , ttl(std::chrono::milliseconds(std::min(config_.ttl_ms, max_ttl_ms)))
-        , max_entries(config_.max_entries)
+        , max_entries(std::min(config_.max_entries, max_max_entries))
         , clock(std::move(clock_))
     {
+        auto logger = getLogger("RangerDecisionCache");
+        if (!config_.enabled)
+        {
+            LOG_INFO(logger, "Ranger decision cache is disabled (ranger.decision_cache.enabled=false)");
+            return;
+        }
+        if (config_.ttl_ms == 0 || config_.max_entries == 0)
+        {
+            LOG_WARNING(
+                logger,
+                "Ranger decision cache is enabled but disabled by its limits: ttl_ms={} max_entries={} (0 turns the cache off)",
+                config_.ttl_ms,
+                config_.max_entries);
+            return;
+        }
+        if (config_.ttl_ms > max_ttl_ms)
+            LOG_WARNING(
+                logger,
+                "ranger.decision_cache.ttl_ms={} is above the policy polling interval, clamped to {}",
+                config_.ttl_ms,
+                max_ttl_ms);
+        if (config_.max_entries > max_max_entries)
+            LOG_WARNING(
+                logger, "ranger.decision_cache.max_entries={} is above the supported maximum, clamped to {}", config_.max_entries, max_max_entries);
+        LOG_INFO(
+            logger,
+            "Ranger decision cache enabled: ttl_ms={} max_entries={}",
+            std::min(config_.ttl_ms, max_ttl_ms),
+            max_entries);
+    }
+
+    /// Cache nodes are freed under the blocker too (they were never charged to a query).
+    ~RangerDecisionCache()
+    {
+        MemoryTrackerBlockerInThread blocker;
+        entries.clear();
+        index.clear();
     }
 
     bool enabled() const { return enabled_; }
@@ -89,6 +139,7 @@ public:
             return std::nullopt;
         if (clock() >= it->second->expires_at)
         {
+            MemoryTrackerBlockerInThread blocker;   /// the node was never charged to a query, do not un-charge this one
             entries.erase(it->second);
             index.erase(it);
             return std::nullopt;
@@ -98,46 +149,73 @@ public:
     }
 
     /// Stores a decision made under `version`. Returns false (nothing stored) if the version is unusable or older than
-    /// the newest one seen. A newer version first clears the cache.
-    bool put(const String & key, bool allowed, const String & version)
+    /// the newest one seen, or if storing failed (memory): caching is best effort and never throws. A newer version
+    /// first clears the cache.
+    bool put(const String & key, bool allowed, const String & version) noexcept
     {
         if (!enabled_)
             return false;
-        std::lock_guard lock(mutex);
-        if (!observeLocked(version))
-            return false;
-
-        auto it = index.find(key);
-        if (it != index.end())
+        MemoryTrackerBlockerInThread blocker;   /// all node allocations and frees below are server memory, not the query's
+        try
         {
-            it->second->allowed = allowed;
-            it->second->expires_at = clock() + ttl;
-            entries.splice(entries.begin(), entries, it->second);
+            std::lock_guard lock(mutex);
+            if (!observeLocked(version))
+                return false;
+
+            auto it = index.find(key);
+            if (it != index.end())
+            {
+                it->second->allowed = allowed;
+                it->second->expires_at = clock() + ttl;
+                entries.splice(entries.begin(), entries, it->second);
+                return true;
+            }
+
+            entries.push_front(Entry{key, allowed, clock() + ttl});
+            try
+            {
+                index.emplace(key, entries.begin());
+            }
+            catch (...)
+            {
+                entries.pop_front();   /// never leave a list entry without an index slot
+                throw;
+            }
+            while (entries.size() > max_entries)
+            {
+                index.erase(entries.back().key);
+                entries.pop_back();
+            }
             return true;
         }
-
-        entries.push_front(Entry{key, allowed, clock() + ttl});
-        index.emplace(key, entries.begin());
-        while (entries.size() > max_entries)
+        catch (...)
         {
-            index.erase(entries.back().key);
-            entries.pop_back();
+            reportFailure("put");
+            return false;
         }
-        return true;
     }
 
     /// Called with the version of every agent response: a newer version invalidates everything.
-    void observeVersion(const String & version)
+    void observeVersion(const String & version) noexcept
     {
         if (!enabled_)
             return;
-        std::lock_guard lock(mutex);
-        observeLocked(version);
+        MemoryTrackerBlockerInThread blocker;
+        try
+        {
+            std::lock_guard lock(mutex);
+            observeLocked(version);
+        }
+        catch (...)
+        {
+            reportFailure("observeVersion");
+        }
     }
 
     /// Drops all entries and forgets the version (agent restarted).
     void reset()
     {
+        MemoryTrackerBlockerInThread blocker;
         std::lock_guard lock(mutex);
         entries.clear();
         index.clear();
@@ -149,6 +227,9 @@ public:
         std::lock_guard lock(mutex);
         return entries.size();
     }
+
+    /// Number of put()/observeVersion() calls that failed (memory) and were skipped.
+    UInt64 failures() const { return failure_count.load(std::memory_order_relaxed); }
 
 private:
     struct Entry
@@ -187,7 +268,7 @@ private:
 
         if (current_version.empty())
         {
-            current_version = version;
+            current_version = version;   /// may throw: the version then stays unset and nothing else changed
             current_parts = std::move(*parsed);
             return true;
         }
@@ -198,17 +279,45 @@ private:
         if (*parsed < current_parts)
             return false;   // out-of-order response from before the last change
 
+        String new_version = version;   /// allocate first: if it throws, no state has changed
         entries.clear();
         index.clear();
-        current_version = version;
+        current_version = std::move(new_version);
         current_parts = std::move(*parsed);
         return true;
+    }
+
+    /// Called from a catch block. Counts the failure and logs it at most once per minute; never throws.
+    void reportFailure(const char * where) noexcept
+    {
+        const UInt64 count = failure_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        try
+        {
+            const Int64 now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(clock().time_since_epoch()).count();
+            Int64 last = last_failure_log_ms.load(std::memory_order_relaxed);
+            if (last != no_log_yet && now_ms - last < failure_log_interval_ms)
+                return;
+            if (!last_failure_log_ms.compare_exchange_strong(last, now_ms, std::memory_order_relaxed))
+                return;
+            tryLogCurrentException(
+                getLogger("RangerDecisionCache"),
+                fmt::format("Ranger decision cache {} failed and was skipped ({} failures so far)", where, count));
+        }
+        catch (...) // NOLINT(bugprone-empty-catch): logging must never make things worse
+        {
+        }
     }
 
     const bool enabled_;
     const std::chrono::milliseconds ttl;
     const size_t max_entries;
     Clock clock;
+
+    static constexpr Int64 failure_log_interval_ms = 60'000;
+    static constexpr Int64 no_log_yet = std::numeric_limits<Int64>::min();
+
+    std::atomic<UInt64> failure_count{0};
+    std::atomic<Int64> last_failure_log_ms{no_log_yet};
 
     mutable std::mutex mutex;
     std::list<Entry> entries;   /// most recently used first
