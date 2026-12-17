@@ -470,7 +470,8 @@ void RangerClient::checkAccessBatch(
             if (flags_end != String::npos)
                 policy_version = response.substr(flags_end + 1);
         }
-        if (!response.starts_with(result_prefix) || flags.size() != count)
+        // Fail closed on any garbled answer: a wrong length or a flag other than A/D means the whole answer is not trusted.
+        if (!response.starts_with(result_prefix) || flags.size() != count || flags.find_first_not_of("AD") != String::npos)
         {
             LOG_WARNING(getLogger("RangerClient"), "Malformed batch response from Ranger agent: {}", response);
             return;   // remaining columns stay denied

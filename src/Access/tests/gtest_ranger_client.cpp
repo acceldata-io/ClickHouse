@@ -382,7 +382,7 @@ TEST(RangerClient, BatchStopOnDenyIsForwarded)
         {
             {
                 std::lock_guard lock(m);
-                seen.push_back(request.substr(0, 8));
+                seen.push_back(request.substr(0, 9));   // "CHECKB\t<flag>\t"
             }
             return columnPolicy(request);
         });
@@ -701,9 +701,9 @@ TEST(RangerClient, ErrorsAndTimeoutsAreNeverCached)
     client.setReady(agent.port());
     EXPECT_FALSE(check(client));
     fail = false;
-    EXPECT_TRUE(check(client));   // the error was not cached
-    EXPECT_TRUE(check(client));
-    EXPECT_EQ(agent.requests, 3u);
+    EXPECT_TRUE(check(client));   // the error was not cached: asked again
+    EXPECT_TRUE(check(client));   // the versioned ALLOW was cached: no request
+    EXPECT_EQ(agent.requests, 2u);
 
     // an agent that is gone: denied, nothing cached
     RangerClient::Config config;
