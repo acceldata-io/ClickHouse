@@ -1,6 +1,7 @@
 #include <Access/RangerAgentSupervisor.h>
 #include <Access/RangerClient.h>
 #include <Common/Exception.h>
+#include <base/errnoToString.h>
 #include <Common/logger_useful.h>
 #include <IO/ReadHelpers.h>
 #include <IO/ReadBufferFromFile.h>
@@ -177,7 +178,7 @@ void RangerAgentSupervisor::drainStdout()
                         String port_str = ipc_addr.substr(colon_pos + 1);
                         try
                         {
-                            UInt16 p = std::stoi(port_str);
+                            UInt16 p = static_cast<UInt16>(std::stoi(port_str));
                             port.store(p, std::memory_order_release);
                             LOG_INFO(getLogger("RangerAgentSupervisor"),
                                 "Ranger agent reported READY on port {}", p);
@@ -439,7 +440,7 @@ void RangerAgentSupervisor::start()
 
     // Launch agent process
     ShellCommand::Config shell_config(config.java_path);
-    shell_config.arguments = args;
+    shell_config.arguments.assign(args.begin(), args.end());
     // Lifecycle is managed here (see pollAgentExit / stop), the ShellCommand destructor must not wait or kill
     shell_config.terminate_in_destructor_strategy = ShellCommand::DestructorStrategy(false, 0);
 
